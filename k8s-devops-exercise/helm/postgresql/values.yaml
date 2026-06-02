@@ -1,0 +1,69 @@
+# PostgreSQL Helm values (Bitnami chart)
+# Deploys PostgreSQL with persistent storage and consumes the pre-created
+# Kubernetes Secret "postgres-credentials" instead of generating its own.
+#
+# Install:
+#   helm repo add bitnami https://charts.bitnami.com/bitnami
+#   helm upgrade --install postgresql bitnami/postgresql \
+#     -n devops -f helm/postgresql/values.yaml
+
+global:
+  postgresql:
+    auth:
+      existingSecret: "postgres-credentials"
+      secretKeys:
+        adminPasswordKey: "postgres-password"
+        userPasswordKey: "password"
+      database: "metricsdb"
+      username: "appuser"
+
+fullnameOverride: postgresql
+
+primary:
+  persistence:
+    enabled: true
+    size: 4Gi
+    # storageClass left empty -> uses cluster default (standard on minikube,
+    # local-path on k3d). Override if needed.
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  # Initialize a table for the date/time records the Jenkins job will write.
+  initdb:
+    scripts:
+      01-init.sql: |
+        CREATE TABLE IF NOT EXISTS run_log (
+          id          SERIAL PRIMARY KEY,
+          run_time    TIMESTAMPTZ NOT NULL DEFAULT now(),
+          source      TEXT NOT NULL DEFAULT 'jenkins-worker'
+        );
+        GRANT ALL PRIVILEGES ON TABLE run_log TO appuser;
+        GRANT USAGE, SELECT ON SEQUENCE run_log_id_seq TO appuser;
+
+# Enable the postgres-exporter sidecar so Grafana/Prometheus can scrape
+# CPU/memory/throughput metrics from the database.
+metrics:
+  enabled: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+  serviceMonitor:
+    enabled: true
+    namespace: monitoring
+    labels:
+      release: kube-prometheus-stack
+
+readReplicas:
+  replicaCount: 0
+
+auth:
+  existingSecret: "postgres-credentials"
+  secretKeys:
+    adminPasswordKey: "postgres-password"
+    userPasswordKey: "password"

@@ -1,0 +1,126 @@
+# Jenkins Helm values (official jenkinsci/jenkins chart)
+#
+# Install:
+#   helm repo add jenkins https://charts.jenkins.io
+#   helm upgrade --install jenkins jenkins/jenkins \
+#     -n devops -f helm/jenkins/values.yaml
+#
+# Notes on "HA mode":
+#   The Jenkins controller is a stateful singleton, so true active/active HA is
+#   not supported by the OSS controller. We achieve high-availability semantics
+#   via: persistent storage (no data loss on restart), a PodDisruptionBudget,
+#   automatic restart, and readiness/liveness probes. Worker pods are fully
+#   ephemeral and scale horizontally on the Kubernetes cloud.
+
+controller:
+  replicaCount: 1                 # OSS controller must be a singleton
+  numExecutors: 0                 # force all builds onto dynamic agent pods
+
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "2"
+      memory: "2Gi"
+
+  # Disable the built-in ServiceLB type so Traefik handles ingress.
+  serviceType: ClusterIP
+
+  # We expose Jenkins through Traefik Ingress, not via the chart's ingress.
+  ingress:
+    enabled: false
+
+  # JVM / probes tuned so restarts recover cleanly (HA-ish behaviour).
+  probes:
+    startupProbe:
+      failureThreshold: 30
+      periodSeconds: 10
+    livenessProbe:
+      failureThreshold: 5
+    readinessProbe:
+      failureThreshold: 3
+
+  installPlugins:
+    - kubernetes
+    - workflow-aggregator
+    - git
+    - configuration-as-code
+    - job-dsl
+    - postgresql-api
+    - matrix-auth
+    - timestamper
+
+  # Configuration as Code: defines the Kubernetes cloud + a seed job that loads
+  # the Job DSL script from this repo.
+  JCasC:
+    defaultConfig: true
+    configScripts:
+      kubernetes-cloud: |
+        jenkins:
+          clouds:
+            - kubernetes:
+                name: "kubernetes"
+                serverUrl: "https://kubernetes.default"
+                namespace: "jenkins-workers"
+                jenkinsUrl: "http://jenkins.devops.svc.cluster.local:8080"
+                jenkinsTunnel: "jenkins-agent.devops.svc.cluster.local:50000"
+                connectTimeout: 30
+                readTimeout: 30
+                containerCapStr: "10"
+                podLabels:
+                  - key: "jenkins"
+                    value: "agent"
+      seed-job: |
+        jobs:
+          - script: >
+              job('seed-dsl-loader') {
+                description('Seeds pipeline jobs from the repo Job DSL script')
+                scm {
+                  git {
+                    remote { url('https://github.com/CHANGE-ME/k8s-devops-exercise.git') }
+                    branch('main')
+                  }
+                }
+                steps {
+                  dsl {
+                    external('jenkins/jobs/record-timestamp-job.groovy')
+                  }
+                }
+              }
+
+  # Allow the seed job's DSL to run without manual script approval.
+  csrf:
+    defaultCrumbIssuer:
+      enabled: true
+      proxyCompatability: true
+
+persistence:
+  enabled: true
+  size: 8Gi
+  storageClass: ""
+
+# High-availability helpers for the controller.
+controller.podDisruptionBudget:
+  enabled: true
+
+agent:
+  enabled: true
+  namespace: jenkins-workers
+  podName: jenkins-agent
+  customJenkinsLabels:
+    - kube-agent
+
+serviceAccount:
+  create: true
+  name: jenkins
+
+# RBAC so the controller can create/delete pods in jenkins-workers.
+rbac:
+  create: true
+  readSecrets: true
+
+# PodDisruptionBudget for the controller (HA semantics).
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
