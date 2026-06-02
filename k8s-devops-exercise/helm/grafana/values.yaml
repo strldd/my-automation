@@ -1,0 +1,51 @@
+# Grafana Helm values (grafana/grafana chart)
+#
+# Install:
+#   helm repo add grafana https://grafana.github.io/helm-charts
+#   helm upgrade --install grafana grafana/grafana \
+#     -n monitoring -f helm/grafana/values.yaml
+#
+# A Prometheus instance (from kube-prometheus-stack) scrapes the PostgreSQL
+# exporter; Grafana queries Prometheus. The dashboard itself is provisioned via
+# Terraform (see terraform/).
+
+adminUser: admin
+adminPassword: "GrafanaAdmin!2024"   # demo only; use a secret in production
+
+persistence:
+  enabled: true
+  size: 2Gi
+  storageClassName: ""
+
+service:
+  type: ClusterIP
+
+# Exposed via Traefik Ingress, not the chart ingress.
+ingress:
+  enabled: false
+
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        access: proxy
+        url: http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090
+        isDefault: true
+
+# Allow Terraform to manage dashboards via the HTTP API.
+grafana.ini:
+  server:
+    root_url: "http://grafana.localhost/"
+    serve_from_sub_path: false
+  security:
+    allow_embedding: true
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
