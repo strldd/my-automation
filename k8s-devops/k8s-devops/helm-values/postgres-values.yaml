@@ -1,0 +1,28 @@
+# PostgreSQL Helm values (bitnami/postgresql)
+# Bonus: credentials come from a pre-created Kubernetes Secret (see manifests/postgres-secret.yaml)
+auth:
+  existingSecret: postgres-secret
+  secretKeys:
+    adminPasswordKey: postgres-password
+    userPasswordKey: password
+  username: jenkins
+  database: jenkinsdb
+
+primary:
+  persistence:
+    enabled: true
+    size: 5Gi
+  # Expose metrics for Grafana / Prometheus scraping
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
