@@ -1,0 +1,6 @@
+#!/bin/execlineb -P
+# s6-rc longrun for VirtDeck (Artix-s6)
+fdmove -c 2 1
+export VIRTDECK_CONFIG /etc/virtdeck/virtdeck.conf
+cd /opt/virtdeck
+/opt/virtdeck/venv/bin/python -m virtdeck.run

@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+# Re-applies VirtDeck host network config (bridges/bonds/VLANs) at boot, before libvirtd.
+description="VirtDeck host network configuration"
+
+depend() {
+	need localmount
+	after modules networking
+	before libvirtd virtdeck
+}
+
+start() {
+	ebegin "Applying VirtDeck host network configuration"
+	/opt/virtdeck/venv/bin/python -m virtdeck.netd --boot
+	eend $?
+}

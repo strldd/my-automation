@@ -1,0 +1,4 @@
+# libvirt-python comes from the distro package (py3-libvirt / libvirt-python3 / libvirt-python)
+flask>=3.0
+flask-sock>=0.7
+gunicorn>=22.0

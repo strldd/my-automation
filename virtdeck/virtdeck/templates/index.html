@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VirtDeck</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ version }}">
+  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
+  <script>try{document.documentElement.dataset.theme=localStorage.getItem('vd-theme')||'dark'}catch(e){}</script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
+        <div><div class="brand-name">VirtDeck</div><div class="brand-sub">v{{ version }}</div></div>
+      </div>
+      <nav class="nav" id="nav"></nav>
+      <div class="sidebar-foot">
+        <div class="host"><span class="dot running" id="conn-dot"></span><span id="host-name">…</span></div>
+        <div class="uri" id="host-uri"></div>
+        <div class="row">
+          <button class="btn sm" id="theme-btn" title="Toggle theme">Theme</button>
+          <form method="post" action="/logout" style="margin:0"><button class="btn sm" type="submit">Sign out ({{ user }})</button></form>
+        </div>
+      </div>
+    </aside>
+    <main class="main">
+      <div class="mobile-top"><button class="btn icon" id="menu-btn" aria-label="Menu">☰</button><b>VirtDeck</b></div>
+      <div id="view"></div>
+    </main>
+  </div>
+  <div class="toasts" id="toasts"></div>
+  <script type="module" src="{{ url_for('static', filename='app.js') }}?v={{ version }}"></script>
+</body>
+</html>

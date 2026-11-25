@@ -1,0 +1,442 @@
+"""VirtDeck — a lightweight web UI for KVM/libvirt on non-systemd distros."""
+from __future__ import annotations
+
+import functools
+import hmac
+import os
+import secrets
+import socket
+import threading
+import time
+
+from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from flask_sock import Sock
+from werkzeug.security import check_password_hash
+
+from . import hostnet, netd
+from .hostnet import NetError
+from .virt import Virt, VirtError
+
+__version__ = "1.1.0"
+
+
+def load_config() -> dict:
+    cfg = {
+        "LIBVIRT_URI": "qemu:///system",
+        "USERNAME": "admin",
+        "PASSWORD_HASH": "",
+        "SECRET_KEY": "",
+        "SECURE_COOKIES": "0",
+    }
+    path = os.environ.get("VIRTDECK_CONFIG", "/etc/virtdeck/virtdeck.conf")
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    for k in list(cfg):
+        if f"VIRTDECK_{k}" in os.environ:
+            cfg[k] = os.environ[f"VIRTDECK_{k}"]
+    return cfg
+
+
+def create_app() -> Flask:
+    cfg = load_config()
+    app = Flask(__name__)
+    app.config.update(
+        SECRET_KEY=cfg["SECRET_KEY"] or secrets.token_hex(32),
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Strict",
+        SESSION_COOKIE_SECURE=cfg["SECURE_COOKIES"] == "1",
+        PERMANENT_SESSION_LIFETIME=60 * 60 * 12,
+        SOCK_SERVER_OPTIONS={"ping_interval": 25},
+    )
+    if not cfg["PASSWORD_HASH"]:
+        app.logger.warning("No PASSWORD_HASH configured — run `virtdeck-passwd` to set one. Login is disabled.")
+    virt = Virt(cfg["LIBVIRT_URI"])
+    sock = Sock(app)
+    failed: dict[str, list[float]] = {}
+
+    # ------------------------------------------------------------- helpers
+    def api(fn):
+        @functools.wraps(fn)
+        def wrapper(*a, **kw):
+            if not session.get("user"):
+                return jsonify(error="Not authenticated"), 401
+            if request.method not in ("GET", "HEAD") and request.headers.get("X-VirtDeck") != "1":
+                return jsonify(error="Missing CSRF header"), 403
+            try:
+                res = fn(*a, **kw)
+            except VirtError as e:
+                return jsonify(error=str(e)), 400
+            except (ValueError, KeyError, TypeError) as e:
+                return jsonify(error=f"Bad request: {e}"), 400
+            if res is None:
+                return jsonify(ok=True)
+            return jsonify(res)
+        return wrapper
+
+    def body() -> dict:
+        return request.get_json(silent=True) or {}
+
+    # ---------------------------------------------------------------- auth
+    @app.get("/login")
+    def login_page():
+        return render_template("login.html", version=__version__, configured=bool(cfg["PASSWORD_HASH"]))
+
+    @app.post("/login")
+    def login():
+        ip = request.remote_addr or "?"
+        recent = [t for t in failed.get(ip, []) if time.time() - t < 300]
+        failed[ip] = recent
+        if len(recent) >= 8:
+            return render_template("login.html", error="Too many attempts. Try again in a few minutes.",
+                                   version=__version__, configured=True), 429
+        user = request.form.get("username", "")
+        pw = request.form.get("password", "")
+        ok = (cfg["PASSWORD_HASH"]
+              and hmac.compare_digest(user, cfg["USERNAME"])
+              and check_password_hash(cfg["PASSWORD_HASH"], pw))
+        if not ok:
+            failed[ip].append(time.time())
+            time.sleep(0.6)
+            return render_template("login.html", error="Invalid username or password",
+                                   version=__version__, configured=bool(cfg["PASSWORD_HASH"])), 401
+        session.clear()
+        session.permanent = True
+        session["user"] = user
+        return redirect(url_for("index"))
+
+    @app.post("/logout")
+    def logout():
+        session.clear()
+        return redirect(url_for("login_page"))
+
+    @app.get("/")
+    def index():
+        if not session.get("user"):
+            return redirect(url_for("login_page"))
+        return render_template("index.html", version=__version__, user=session["user"])
+
+    # ---------------------------------------------------------------- host
+    @app.get("/api/host")
+    @api
+    def host():
+        return virt.host()
+
+    @app.get("/api/overview")
+    @api
+    def overview():
+        return {"host": virt.host(), "domains": virt.domains()}
+
+    # ------------------------------------------------------------- domains
+    @app.get("/api/domains")
+    @api
+    def domains():
+        return virt.domains()
+
+    @app.post("/api/domains")
+    @api
+    def domain_create():
+        return {"uuid": virt.create_domain(body())}
+
+    @app.get("/api/domains/<ident>")
+    @api
+    def domain_get(ident):
+        return virt.domain(ident)
+
+    @app.delete("/api/domains/<ident>")
+    @api
+    def domain_delete(ident):
+        virt.delete(ident, request.args.get("storage") == "1")
+
+    @app.post("/api/domains/<ident>/action/<action>")
+    @api
+    def domain_action(ident, action):
+        virt.action(ident, action)
+
+    @app.post("/api/domains/<ident>/resources")
+    @api
+    def domain_resources(ident):
+        b = body()
+        virt.update_resources(ident, b.get("vcpus"), b.get("memory"))
+
+    @app.post("/api/domains/<ident>/media")
+    @api
+    def domain_media(ident):
+        b = body()
+        virt.change_media(ident, b["target"], b.get("path") or None)
+
+    @app.post("/api/domains/<ident>/clone")
+    @api
+    def domain_clone(ident):
+        return {"uuid": virt.clone(ident, body()["name"])}
+
+    @app.get("/api/domains/<ident>/xml")
+    @api
+    def domain_xml(ident):
+        return {"xml": virt.get_xml(ident)}
+
+    @app.put("/api/domains/<ident>/xml")
+    @api
+    def domain_xml_put(ident):
+        virt.set_xml(ident, body()["xml"])
+
+    @app.get("/api/domains/<ident>/snapshots")
+    @api
+    def snaps(ident):
+        return virt.snapshots(ident)
+
+    @app.post("/api/domains/<ident>/snapshots")
+    @api
+    def snap_create(ident):
+        b = body()
+        virt.snapshot_create(ident, b["name"], b.get("description", ""))
+
+    @app.post("/api/domains/<ident>/snapshots/<name>/revert")
+    @api
+    def snap_revert(ident, name):
+        virt.snapshot_revert(ident, name)
+
+    @app.delete("/api/domains/<ident>/snapshots/<name>")
+    @api
+    def snap_delete(ident, name):
+        virt.snapshot_delete(ident, name)
+
+    # ------------------------------------------------------------- storage
+    @app.get("/api/pools")
+    @api
+    def pools():
+        return virt.pools()
+
+    @app.post("/api/pools")
+    @api
+    def pool_create():
+        b = body()
+        virt.pool_create_dir(b["name"], b["path"])
+
+    @app.post("/api/pools/<name>/action/<action>")
+    @api
+    def pool_action(name, action):
+        virt.pool_action(name, action)
+
+    @app.get("/api/pools/<name>/volumes")
+    @api
+    def volumes(name):
+        return virt.volumes(name)
+
+    @app.post("/api/pools/<name>/volumes")
+    @api
+    def volume_create(name):
+        b = body()
+        return {"path": virt.volume_create(name, b["name"], b["size"], b.get("format", "qcow2"))}
+
+    @app.delete("/api/pools/<name>/volumes/<vol>")
+    @api
+    def volume_delete(name, vol):
+        virt.volume_delete(name, vol)
+
+    @app.post("/api/pools/<name>/volumes/<vol>/resize")
+    @api
+    def volume_resize(name, vol):
+        virt.volume_resize(name, vol, body()["size"])
+
+    @app.put("/api/pools/<name>/upload")
+    @api
+    def volume_upload(name):
+        size = request.content_length
+        if not size:
+            raise VirtError("Content-Length required")
+        vol = request.args["name"]
+        stream = request.stream
+
+        def chunks():
+            remaining = size
+            while remaining > 0:
+                b = stream.read(min(1024 * 1024, remaining))
+                if not b:
+                    break
+                remaining -= len(b)
+                yield b
+        return {"path": virt.volume_upload(name, vol, size, chunks())}
+
+    @app.post("/api/pools/<name>/download")
+    @api
+    def volume_download(name):
+        b = body()
+        return {"job": virt.start_download(name, b.get("name", "").strip(), b["url"].strip())}
+
+    @app.get("/api/jobs")
+    @api
+    def jobs():
+        return sorted(virt.jobs.values(), key=lambda j: j["started"], reverse=True)
+
+    @app.delete("/api/jobs/<job_id>")
+    @api
+    def job_clear(job_id):
+        j = virt.jobs.get(job_id)
+        if j and j["status"] != "running":
+            virt.jobs.pop(job_id, None)
+
+    @app.get("/api/isos")
+    @api
+    def isos():
+        return virt.isos()
+
+    # ------------------------------------------------------------ networks
+    @app.get("/api/networks")
+    @api
+    def networks():
+        return virt.networks()
+
+    @app.post("/api/networks")
+    @api
+    def network_create():
+        b = body()
+        virt.network_create(b["name"], b.get("mode", "nat"), b.get("cidr"), b.get("bridge"))
+
+    @app.post("/api/networks/<name>/action/<action>")
+    @api
+    def network_action(name, action):
+        virt.network_action(name, action)
+
+    @app.get("/api/networks/<name>/leases")
+    @api
+    def network_leases(name):
+        return virt.network_leases(name)
+
+    # -------------------------------------------------------- host network
+    def netd_call(req, timeout=120):
+        try:
+            return netd.call(req, timeout)
+        except NetError as e:
+            raise VirtError(str(e)) from e
+
+    @app.get("/api/hostnet")
+    @api
+    def hostnet_state():
+        try:
+            state = hostnet.read_state()
+        except NetError as e:
+            raise VirtError(str(e)) from e
+        try:
+            status = netd.call({"op": "status"}, 10)
+            status["available"] = True
+        except NetError as e:
+            status = {"available": False, "reason": str(e), "committed": None, "pending": None}
+        try:
+            libvirt_bridges = {n["bridge"]: n["name"] for n in virt.networks() if n.get("bridge")}
+        except VirtError:
+            libvirt_bridges = {}
+        for l in state["links"]:
+            if l["name"] in libvirt_bridges:
+                l["libvirt_network"] = libvirt_bridges[l["name"]]
+        return {**state, **status}
+
+    @app.post("/api/hostnet/plan")
+    @api
+    def hostnet_plan():
+        return netd_call({"op": "plan", "config": body().get("config")}, 30)
+
+    @app.post("/api/hostnet/apply")
+    @api
+    def hostnet_apply():
+        b = body()
+        return netd_call({"op": "apply", "config": b.get("config"), "timeout": b.get("timeout", 90)})
+
+    @app.post("/api/hostnet/confirm")
+    @api
+    def hostnet_confirm():
+        return netd_call({"op": "confirm"}, 30)
+
+    @app.post("/api/hostnet/rollback")
+    @api
+    def hostnet_rollback():
+        return netd_call({"op": "rollback"})
+
+    @app.post("/api/hostnet/export")
+    @api
+    def hostnet_export():
+        b = body()
+        try:
+            live = hostnet.read_state()
+            cfg = hostnet.normalize(b.get("config") or {"interfaces": []}, live, b.get("config"))
+            text = hostnet.export_ifupdown(cfg) if b.get("format") == "ifupdown" else hostnet.export_shell(cfg, live)
+        except NetError as e:
+            raise VirtError(str(e)) from e
+        return {"text": text}
+
+    @app.get("/api/hostnet/bridges")
+    @api
+    def hostnet_bridges():
+        try:
+            return [l["name"] for l in hostnet.read_state()["links"]
+                    if l["kind"] == "bridge" and not l["protected"]]
+        except NetError:
+            return []
+
+    # ------------------------------------------------------------- console
+    @sock.route("/ws/console/<ident>")
+    def console(ws, ident):
+        if not session.get("user"):
+            ws.close(reason=1008, message="Not authenticated")
+            return
+        try:
+            host, port = virt.vnc_target(ident)
+            tcp = socket.create_connection((host, port), timeout=10)
+            tcp.settimeout(None)
+        except (VirtError, OSError) as e:
+            ws.close(reason=1011, message=str(e)[:120])
+            return
+        stop = threading.Event()
+
+        def pump_tcp_to_ws():
+            try:
+                while not stop.is_set():
+                    data = tcp.recv(65536)
+                    if not data:
+                        break
+                    ws.send(data)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                stop.set()
+                try:
+                    ws.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        t = threading.Thread(target=pump_tcp_to_ws, daemon=True)
+        t.start()
+        try:
+            while not stop.is_set():
+                data = ws.receive(timeout=1)
+                if data is None:
+                    continue
+                if isinstance(data, str):
+                    data = data.encode()
+                tcp.sendall(data)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            stop.set()
+            try:
+                tcp.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            tcp.close()
+
+    @app.after_request
+    def headers(resp):
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        return resp
+
+    return app
+
+
+app = create_app()

@@ -1,0 +1,6 @@
+#!/bin/sh
+# runit service for VirtDeck (Void, Artix-runit)
+exec 2>&1
+export VIRTDECK_CONFIG=/etc/virtdeck/virtdeck.conf
+cd /opt/virtdeck || exit 1
+exec /opt/virtdeck/venv/bin/python -m virtdeck.run

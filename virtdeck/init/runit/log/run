@@ -1,0 +1,3 @@
+#!/bin/sh
+mkdir -p /var/log/virtdeck
+exec svlogd -tt /var/log/virtdeck

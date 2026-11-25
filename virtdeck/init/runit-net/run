@@ -1,0 +1,5 @@
+#!/bin/sh
+# runit "oneshot": apply VirtDeck host network config once, then idle.
+exec 2>&1
+/opt/virtdeck/venv/bin/python -m virtdeck.netd --boot
+exec chpst -b virtdeck-net-done sleep 2147483647

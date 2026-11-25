@@ -1,0 +1,31 @@
+# /etc/virtdeck/virtdeck.conf
+# Plain KEY=VALUE file read by VirtDeck itself (it is NOT sourced by a shell,
+# so the '$' characters in PASSWORD_HASH are safe).
+
+# libvirt connection. qemu:///system manages system-wide VMs.
+LIBVIRT_URI=qemu:///system
+
+# Address:port for the web UI. Use 127.0.0.1:8080 if you put it behind a reverse proxy.
+BIND=0.0.0.0:8080
+
+# Unprivileged account the service drops to (must be in the 'libvirt' group).
+RUN_AS=virtdeck
+
+# Optional built-in TLS. When both are set, cookies are marked Secure.
+#CERTFILE=/etc/virtdeck/tls/cert.pem
+#KEYFILE=/etc/virtdeck/tls/key.pem
+
+# Set this to 1 if TLS is terminated by a reverse proxy in front of VirtDeck.
+SECURE_COOKIES=0
+
+# Host network management (bridges/bonds/VLANs). Runs a small root helper
+# alongside the web app; set to 0 to disable and make the page read-only.
+HOSTNET=1
+
+# Worker threads (each open VNC console holds one).
+THREADS=32
+
+# Login — set with `virtdeck-passwd`, do not edit by hand.
+USERNAME="admin"
+PASSWORD_HASH=""
+SECRET_KEY=""

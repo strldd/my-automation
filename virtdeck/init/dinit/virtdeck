@@ -1,0 +1,9 @@
+# dinit service for VirtDeck (Artix-dinit)
+# Config path defaults to /etc/virtdeck/virtdeck.conf.
+type            = process
+command         = /opt/virtdeck/venv/bin/python -m virtdeck.run
+working-dir     = /opt/virtdeck
+logfile         = /var/log/virtdeck.log
+restart         = true
+restart-delay   = 3
+smooth-recovery = true

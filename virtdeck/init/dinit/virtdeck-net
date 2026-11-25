@@ -1,0 +1,4 @@
+# Re-applies VirtDeck host network config (bridges/bonds/VLANs) at boot.
+type            = scripted
+command         = /opt/virtdeck/venv/bin/python -m virtdeck.netd --boot
+logfile         = /var/log/virtdeck-net.log
