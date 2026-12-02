@@ -41,6 +41,9 @@ const P = {
   bond: '<path d="M4 7h6a3 3 0 0 1 0 6H8M20 17h-6a3 3 0 0 1 0-6h2"/>',
   vlan: '<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="1.5"/><circle cx="14" cy="12" r="1.5"/><circle cx="10" cy="18" r="1.5"/>',
   warn: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>',
+  eject: '<path d="M5 15l7-9 7 9z"/><path d="M5 19h14"/>',
+  down: '<path d="M6 9l6 6 6-6"/>',
+  usb: '<circle cx="12" cy="19" r="2"/><path d="M12 17V4"/><path d="M10 6l2-2.5L14 6"/><path d="M12 13.5l-4-2.5V8.5"/><rect x="6.5" y="6" width="3" height="2.5"/><path d="M12 11l4-2.5V7.5"/><circle cx="16" cy="6" r="1.4"/>',
 };
 const icon = (name, size = 16, extra = '') =>
   `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" ${extra}>${P[name] || ''}</svg>`;
@@ -72,7 +75,11 @@ async function api(method, path, body) {
   if (r.status === 401) { location.href = '/login'; throw new Error('Session expired'); }
   let data = null;
   try { data = await r.json(); } catch { /* empty */ }
-  if (!r.ok) throw new Error((data && data.error) || `${r.status} ${r.statusText}`);
+  if (!r.ok) {
+    const err = new Error((data && data.error) || `${r.status} ${r.statusText}`);
+    err.code = data && data.code;
+    throw err;
+  }
   return data;
 }
 const GET = (p) => api('GET', p);
@@ -105,7 +112,7 @@ function modal({ title, body, submit = 'Save', danger = false, wide = false, onS
       </div></form>`;
     const form = $('form', back);
     const close = (v) => { back.remove(); document.removeEventListener('keydown', onKey); resolve(v); };
-    const onKey = (e) => { if (e.key === 'Escape') close(null); };
+    const onKey = (e) => { if (e.key === 'Escape' && back === $$('.modal-back').pop()) close(null); };
     document.addEventListener('keydown', onKey);
     $$('[data-x]', back).forEach((b) => (b.onclick = () => close(null)));
     back.addEventListener('mousedown', (e) => { if (e.target === back) close(null); });
@@ -158,6 +165,7 @@ const routes = {
   machines: { title: 'Machines', icon: 'vm', render: viewMachines },
   storage: { title: 'Storage', icon: 'disk', render: viewStorage },
   networks: { title: 'Virtual networks', icon: 'net', render: viewNetworks },
+  usb: { title: 'USB devices', icon: 'usb', render: viewUsb },
   hostnet: { title: 'Host network', icon: 'port', render: viewHostNet },
   jobs: { title: 'Downloads', icon: 'jobs', render: viewJobs },
 };
@@ -168,6 +176,7 @@ function renderNav() {
     machines: S.domains.length ? `${S.domains.filter((d) => d.active).length}/${S.domains.length}` : '',
     storage: S.pools.length || '',
     networks: S.networks.length || '',
+    usb: S.usbCount || '',
     jobs: S.jobs.filter((j) => j.status === 'running').length || '',
   };
   $('#nav').innerHTML = Object.entries(routes).map(([k, r]) =>
@@ -180,21 +189,39 @@ function parseHash() {
   return { name, params: parts.slice(1) };
 }
 
+const VERSION = document.querySelector('meta[name="virtdeck-version"]')?.content || '';
+
+// Every navigation bumps navSeq. Rendering is async (it awaits the API), so work that
+// started on a page the user has already left must not touch the new page's DOM or
+// report errors — it just stops.
+let navSeq = 0;
+const stale = (seq) => seq !== navSeq;
+
 async function navigate() {
+  const seq = ++navSeq;
   if (rfb) { try { if (!rfb._vdDown) rfb.disconnect(); } catch { /* */ } rfb = null; }
   current = parseHash();
+  document.title = `${routes[current.name].title} · VirtDeck v${VERSION}`;
   $('#sidebar').classList.remove('open');
   renderNav();
   $('#view').innerHTML = '<div class="skeleton" style="width:220px;height:26px;margin-bottom:24px"></div><div class="skeleton" style="height:120px"></div>';
-  await routes[current.name].render(true);
+  try {
+    await routes[current.name].render(true);
+  } catch (e) {
+    if (stale(seq)) return;          // user moved on while this page was loading
+    console.warn(e);
+    toast(e.message || String(e), 'bad');
+  }
 }
 
 async function refresh() {
   if (!current || document.hidden) return;
+  const seq = navSeq;
   try {
     await routes[current.name].render(false);
-    $('#conn-dot').className = 'dot running';
+    if (!stale(seq)) $('#conn-dot').className = 'dot running';
   } catch (e) {
+    if (stale(seq)) return;          // a page change raced this refresh: not a failure
     $('#conn-dot').className = 'dot crashed';
     console.warn(e);
   }
@@ -273,7 +300,7 @@ function vmActions(d) {
   if (!d.active) items.push({ label: 'Start', icon: 'play', run: A('start', `Starting ${d.name}`) });
   if (d.state === 'running') {
     items.push({ label: 'Shut down', icon: 'power', run: A('shutdown', `Shutdown signal sent to ${d.name}`) });
-    items.push({ label: 'Reboot', icon: 'reboot', run: A('reboot', `Rebooting ${d.name}`) });
+    items.push({ label: 'Reboot', icon: 'reboot', run: A('reboot', `Reboot requested for ${d.name}`) });
     items.push({ label: 'Pause', icon: 'pause', run: A('suspend', `${d.name} paused`) });
   }
   if (d.state === 'paused') items.push({ label: 'Resume', icon: 'play', run: A('resume', `${d.name} resumed`) });
@@ -329,13 +356,13 @@ function drawMachines() {
     <tbody>${list.map((d) => `
       <tr class="click" data-uuid="${d.uuid}">
         <td><div class="name-cell"><div class="ico-box" style="${d.active ? 'color:var(--green)' : ''}">${icon('vm', 17)}</div><div><div class="n">${esc(d.name)}</div><div class="s">${d.autostart ? 'autostart · ' : ''}${d.firmware.toUpperCase()}${d.snapshot_count ? ` · ${d.snapshot_count} snapshot${d.snapshot_count > 1 ? 's' : ''}` : ''}</div></div></div></td>
-        <td><span class="badge ${d.state}"><span class="dot ${d.state}" style="box-shadow:none"></span>${d.state.replace('-', ' ')}</span></td>
+        <td><span class="badge ${d.state}"><span class="dot ${d.state}" style="box-shadow:none"></span>${d.state.replace('-', ' ')}</span>${powerBadge(d)}</td>
         <td class="num hide-sm">${d.vcpus}</td>
         <td class="num hide-sm">${bytes(d.memory)}</td>
         <td style="width:150px">${d.active ? `<div class="mini-bar"><div class="bar ${barColor(d.cpu_pct || 0)}"><i style="width:${d.cpu_pct || 0}%"></i></div><span>${d.cpu_pct == null ? '…' : d.cpu_pct.toFixed(0) + '%'}</span></div>` : '<span class="faint">—</span>'}</td>
         <td class="hide-sm">${d.nics.flatMap((n) => n.ips).slice(0, 2).map((ip) => `<span class="ip">${esc(ip)}</span>`).join('') || '<span class="faint">—</span>'}</td>
         <td class="actions">
-          ${d.active
+          ${d.power?.status === 'unresponsive' ? `<button class="btn sm danger" data-act="power-force">${d.power.action === 'reboot' ? 'Force reset' : 'Force off'}</button> ` : ''}${d.active
             ? `<button class="btn sm icon" data-act="console" title="Console">${icon('screen', 15)}</button> <button class="btn sm icon" data-act="shutdown" title="Shut down">${icon('power', 15)}</button>`
             : `<button class="btn sm icon" data-act="start" title="Start" style="color:var(--green)">${icon('play', 14)}</button>`}
           <button class="btn sm icon ghost" data-act="more" title="More">${icon('more', 16)}</button>
@@ -351,7 +378,7 @@ function drawMachines() {
       const a = b.dataset.act;
       if (a === 'more') return menu(b, vmActions(d));
       if (a === 'console') return (location.hash = `#/machines/${d.uuid}/console`);
-      run(() => POST(`/api/domains/${d.uuid}/action/${a}`), a === 'start' ? `Starting ${d.name}` : `Shutdown signal sent to ${d.name}`);
+      run(() => POST(`/api/domains/${d.uuid}/action/${a}`), a === 'start' ? `Starting ${d.name}` : a === 'power-force' ? `Forced ${d.name}` : `Shutdown requested for ${d.name}`);
     };
   });
 }
@@ -396,6 +423,7 @@ async function viewMachine(first) {
         <div class="spacer" style="flex:1"></div>
         <div class="btn-group" id="vm-btns"></div>
       </div>
+      <div id="vm-power"></div>
       <div class="tabs">${tabs.map(([k, l]) => `<a href="#/machines/${d.uuid}/${k}" class="${tab === k ? 'on' : ''}">${l}</a>`).join('')}</div>
       <div id="tab"></div></div>`;
     const btns = $('#vm-btns');
@@ -408,10 +436,75 @@ async function viewMachine(first) {
       if (b.dataset.a === 'more') return menu(b, vmActions(d));
       run(() => POST(`/api/domains/${d.uuid}/action/${b.dataset.a}`), `${b.textContent.trim()}: ${d.name}`);
     };
+    drawPowerBanner(d);
     await renderTab(d, tab, true);
-  } else if (tab === 'overview' || tab === 'snapshots') {
-    await renderTab(d, tab, false);
+  } else {
+    drawPowerBanner(d);
+    if (tab === 'overview' || tab === 'snapshots') await renderTab(d, tab, false);
   }
+}
+
+/* -------------------------------------------------------- power requests */
+function powerBadge(d) {
+  const p = d.power;
+  if (!p) return '';
+  const what = p.action === 'reboot' ? 'reboot' : 'shutdown';
+  if (p.status === 'requested') return ` <span class="badge paused" title="Waiting for the guest">${what} requested…</span>`;
+  if (p.status === 'unresponsive') return ` <span class="badge crashed" title="The guest ignored the ${what} request">not responding</span>`;
+  if (p.status === 'forced') return ` <span class="badge accent">${p.action === 'reboot' ? 'force-reset' : 'forced off'}</span>`;
+  if (p.status === 'done' && p.action === 'reboot') return ' <span class="badge running">rebooted</span>';
+  return '';
+}
+
+function drawPowerBanner(d) {
+  const el = $('#vm-power');
+  if (!el) return;
+  const p = d.power;
+  if (!p) { el.innerHTML = ''; return; }
+  const reboot = p.action === 'reboot';
+  const verb = reboot ? 'reboot' : 'shutdown';
+  const forceLbl = reboot ? 'Force reset' : 'Force off';
+  const via = p.method ? ` via ${esc(p.method)}` : '';
+  let cls = 'info', ic = reboot ? 'reboot' : 'power', msg = '', btns = '';
+  if (p.status === 'requested') {
+    msg = `<b>${reboot ? 'Reboot' : 'Shutdown'} requested${via}</b> — waiting for the guest (${p.elapsed}s).
+      ${reboot && !p.acknowledged && !p.cad_sent && p.method ? '<span class="muted">If ACPI is ignored, Ctrl+Alt+Del is tried next.</span>' : ''}
+      ${p.fallback === 'force' && !p.acknowledged ? `<span class="muted">Forcing in ${p.remaining}s if it doesn't respond.</span>` : ''}
+      ${p.acknowledged ? '<span class="muted">The guest agent accepted the request.</span>' : ''}`;
+    btns = `<button class="btn sm danger" data-pw="power-force">${forceLbl} now</button>`;
+  } else if (p.status === 'unresponsive') {
+    cls = 'warn'; ic = 'warn';
+    msg = `<b>The guest didn't respond to the ${verb} request</b> (tried ${esc(p.method || 'ACPI')} for ${p.elapsed}s).
+      <div class="muted" style="font-size:12.5px">It probably doesn't handle ACPI power events — common for installers, live ISOs and minimal installs. Install <code>acpid</code> or <code>qemu-guest-agent</code> in the guest, or let VirtDeck force it automatically (Settings → Power).</div>`;
+    btns = `<button class="btn sm" data-pw="power-dismiss">Keep waiting</button><button class="btn sm danger solid" data-pw="power-force">${forceLbl}</button>`;
+  } else if (p.status === 'done') {
+    cls = 'ok'; ic = 'check'; msg = reboot ? `<b>Rebooted</b>${via}.` : `<b>Shut down</b>${via}.`;
+  } else if (p.status === 'forced') {
+    cls = 'ok'; ic = 'check'; msg = `<b>${reboot ? 'Reset' : 'Powered off'} forcefully</b> after the guest didn't respond to the ${verb} request.`;
+  } else if (p.status === 'stopped') {
+    cls = 'warn'; ic = 'warn'; msg = '<b>The machine powered off</b> instead of rebooting.';
+  } else if (p.status === 'unknown') {
+    cls = 'warn'; ic = 'warn'; msg = `<b>Reboot requested${via}</b>, but VirtDeck can't observe reboots on this connection. Check the console.`;
+    btns = `<button class="btn sm" data-pw="power-dismiss">Dismiss</button>`;
+  } else if (p.status === 'error') {
+    cls = 'warn'; ic = 'warn'; msg = `<b>${reboot ? 'Reboot' : 'Shutdown'} failed:</b> ${esc(p.error || 'unknown error')}`;
+    btns = `<button class="btn sm" data-pw="power-dismiss">Dismiss</button><button class="btn sm danger" data-pw="power-force">${forceLbl}</button>`;
+  }
+  el.innerHTML = `<div class="banner ${cls}">${icon(ic, 18)}<div style="flex:1">${msg}</div>${btns}</div>`;
+  $$('[data-pw]', el).forEach((b) => (b.onclick = () => run(() => POST(`/api/domains/${d.uuid}/action/${b.dataset.pw}`),
+    b.dataset.pw === 'power-force' ? `${forceLbl}: ${d.name}` : null)));
+}
+
+async function pollPower() {
+  const id = current?.params?.[0];
+  if (!id) return;
+  const seq = navSeq;
+  try {
+    const d = await GET(`/api/domains/${enc(id)}`);
+    if (stale(seq)) return;
+    if ($('#vm-root')?.dataset.state !== d.state) return navigate();
+    drawPowerBanner(d);
+  } catch { /* transient */ }
 }
 
 async function renderTab(d, tab, first) {
@@ -428,21 +521,28 @@ async function renderTab(d, tab, first) {
         <dt>Machine</dt><dd>${esc(d.arch || '')} ${esc(d.machine || '')}</dd>
         <dt>Display</dt><dd>${d.graphics ? `${esc(d.graphics.type).toUpperCase()} ${d.graphics.port && d.graphics.port !== '-1' ? `· ${esc(d.graphics.listen || '')}:${esc(d.graphics.port)}` : ''}` : 'none'}</dd>
         <dt>Persistent</dt><dd>${d.persistent ? 'yes' : 'no (transient)'}</dd>
+        ${d.settings?.auto_eject ? `<dt>Install media</dt><dd><span class="badge accent" title="Set under Settings → Install media">${icon('eject', 12)} ejects at next reboot</span></dd>` : ''}
         ${d.description ? `<dt>Description</dt><dd>${esc(d.description)}</dd>` : ''}
       </dl></div></div>
       <div>
-        <div class="card"><div class="card-head"><h3>Storage</h3></div><div class="card-body" style="padding-top:4px;padding-bottom:4px"><div class="list">
-          ${d.disks.map((x) => `<div class="list-item"><div class="ico-box">${icon(x.device === 'cdrom' ? 'disc' : 'disk', 16)}</div>
-            <div class="grow"><div class="t1">${esc(x.target)} <span class="faint" style="font-weight:400">· ${esc(x.device)} · ${esc(x.bus)}${x.format ? ' · ' + esc(x.format) : ''}</span></div><div class="t2" title="${esc(x.source)}">${esc(x.source || (x.device === 'cdrom' ? 'empty' : '—'))}</div></div>
-            ${x.device === 'cdrom' ? `<button class="btn sm" data-cd="${esc(x.target)}">Change</button>` : ''}</div>`).join('') || '<div class="list-item faint">No disks</div>'}
+        <div class="card"><div class="card-head"><h3>Storage</h3><div class="spacer"></div>
+          ${d.disks.filter((x) => x.device === 'cdrom' && x.source).length > 1 ? `<button class="btn sm" id="eject-all">${icon('eject', 13)} Eject all</button>` : ''}</div>
+          <div class="card-body" style="padding-top:4px;padding-bottom:4px"><div class="list">
+          ${d.disks.map((x) => driveRow(d, x)).join('') || '<div class="list-item faint">No disks</div>'}
         </div></div></div>
         <div class="card mt"><div class="card-head"><h3>Network</h3></div><div class="card-body" style="padding-top:4px;padding-bottom:4px"><div class="list">
           ${d.nics.map((n) => `<div class="list-item"><div class="ico-box">${icon('net', 16)}</div>
             <div class="grow"><div class="t1">${esc(n.source || n.type)} <span class="faint" style="font-weight:400">· ${esc(n.model || '')}</span></div><div class="t2">${esc(n.mac || '')}</div></div>
             <div>${n.ips.map((ip) => `<span class="ip">${esc(ip)}</span>`).join('') || (d.active ? '<span class="faint" style="font-size:12px">no lease</span>' : '')}</div></div>`).join('') || '<div class="list-item faint">No interfaces</div>'}
         </div></div></div>
+        ${usbCardHtml(d)}
       </div></div>`;
     $$('[data-cd]', el).forEach((b) => (b.onclick = () => changeMedia(d, b.dataset.cd)));
+    $$('[data-eject]', el).forEach((b) => (b.onclick = () => ejectDrive(d, b.dataset.eject)));
+    $$('[data-eject-more]', el).forEach((b) => (b.onclick = () => ejectMenu(d, b.dataset.ejectMore, b)));
+    if ($('#eject-all', el)) $('#eject-all', el).onclick = () => ejectAll(d);
+    $$('[data-usb-rm]', el).forEach((b) => (b.onclick = () => usbDetach(d, d.usb[+b.dataset.usbRm])));
+    if ($('[data-usb-add]', el)) $('[data-usb-add]', el).onclick = () => usbShare({ vm: d });
   } else if (tab === 'console') {
     if (first) await renderConsole(d, el);
   } else if (tab === 'snapshots') {
@@ -489,13 +589,36 @@ async function renderTab(d, tab, first) {
           <button class="btn sm" id="clone-btn" ${d.active ? 'disabled' : ''}>Clone…</button></div>
         <div class="list-item"><div class="grow"><div class="t1" style="color:var(--red)">Delete machine</div><div class="faint" style="font-size:12.5px">Remove definition and optionally its disks</div></div>
           <button class="btn sm danger" id="del-btn">Delete…</button></div>
-      </div></div></div></div>`;
+      </div></div></div></div>
+      <form class="card mt" id="pw-form"><div class="card-head"><h3>Power</h3><span class="faint" style="font-size:12px">what Reboot and Shut down do when the guest ignores them</span></div><div class="card-body">
+        <div class="row3">
+          <div class="field"><label>If the guest doesn't respond</label><select class="input" name="power_fallback">
+            <option value="ask" ${d.settings.power_fallback === 'ask' ? 'selected' : ''}>Tell me (offer Force)</option>
+            <option value="force" ${d.settings.power_fallback === 'force' ? 'selected' : ''}>Force reset / power off automatically</option></select></div>
+          <div class="field"><label>Give up after (seconds)</label><input class="input" type="number" name="power_timeout" min="15" max="3600" value="${d.settings.power_timeout}"></div>
+          <div class="field"><label>Guest OS</label><select class="input" name="os">${['linux', 'windows', 'other'].map((o) => `<option ${d.settings.os === o ? 'selected' : ''}>${o}</option>`).join('')}</select></div>
+        </div>
+        <label class="check"><input type="checkbox" name="cad" ${d.settings.cad ? 'checked' : ''}> Send Ctrl+Alt+Del when a reboot is ignored <span class="faint">— makes busybox/runit/systemd guests reboot cleanly even without acpid (never sent to Windows)</span></label>
+        <p class="faint" style="font-size:12px">Order tried: QEMU guest agent → ACPI power button → Ctrl+Alt+Del → your choice above. Forcing is like pressing the reset/power button: unsaved data in the guest is lost.</p>
+        <button class="btn primary" type="submit">Save power settings</button>
+      </div></form>
+      <form class="card mt" id="media-form"><div class="card-head"><h3>Install media</h3><span class="faint" style="font-size:12px">stop the installer booting again after it finishes</span></div><div class="card-body">
+        <label class="check"><input type="checkbox" name="auto_eject" ${d.settings.auto_eject ? 'checked' : ''}><span>Eject the disc automatically when the machine next reboots or shuts down
+          <span class="faint">— one-shot: every CD is ejected (even if the guest locked it) and this switches itself off. Leave it off if your installer needs the disc after its first restart; some do.</span></span></label>
+        <div class="btn-group"><button class="btn primary" type="submit">Save</button>
+          <button class="btn" type="button" id="eject-all2" ${d.disks.some((x) => x.device === 'cdrom' && x.source) ? '' : 'disabled'}>${icon('eject', 13)} Eject all discs now</button></div>
+      </div></form>`;
     const f = $('#res-form');
     $$('input[type=range]', f).forEach((r) => (r.oninput = () => (r.nextElementSibling.textContent = r.name === 'memory' ? bytes(r.value * 1048576) : r.value)));
     f.onsubmit = (e) => { e.preventDefault(); run(() => POST(`/api/domains/${d.uuid}/resources`, { vcpus: +f.vcpus.value, memory: +f.memory.value }), 'Resources saved'); };
     $('#as-btn').onclick = () => run(() => POST(`/api/domains/${d.uuid}/action/${d.autostart ? 'autostart-off' : 'autostart-on'}`), 'Autostart updated').then(() => navigate());
     $('#clone-btn').onclick = () => cloneVm(d);
     $('#del-btn').onclick = () => deleteVm(d);
+    const mf = $('#media-form');
+    mf.onsubmit = (e) => { e.preventDefault(); run(() => api('PUT', `/api/domains/${d.uuid}/settings`, { auto_eject: mf.auto_eject.checked }), 'Install media settings saved'); };
+    $('#eject-all2').onclick = () => ejectAll(d);
+    const pf = $('#pw-form');
+    pf.onsubmit = (e) => { e.preventDefault(); run(() => api('PUT', `/api/domains/${d.uuid}/settings`, { power_fallback: pf.power_fallback.value, power_timeout: +pf.power_timeout.value, os: pf.os.value, cad: pf.cad.checked }), 'Power settings saved'); };
   } else if (tab === 'xml') {
     const { xml } = await GET(`/api/domains/${d.uuid}/xml`);
     el.innerHTML = `<div class="toolbar"><span class="muted" style="font-size:13px">Edit the persistent domain definition. Changes apply on next boot.</span><div class="spacer" style="flex:1"></div>
@@ -509,14 +632,81 @@ async function renderTab(d, tab, first) {
   }
 }
 
+const baseName = (p) => String(p || '').split('/').pop();
+
+function driveRow(d, x) {
+  const isCd = x.device === 'cdrom';
+  // A live-only eject/insert leaves the saved config on the old disc; say so.
+  const pending = isCd && x.config_source !== undefined && (x.config_source || null) !== (x.source || null);
+  return `<div class="list-item"><div class="ico-box">${icon(isCd ? 'disc' : 'disk', 16)}</div>
+    <div class="grow"><div class="t1">${esc(x.target)} <span class="faint" style="font-weight:400">· ${esc(x.device)} · ${esc(x.bus)}${x.format ? ' · ' + esc(x.format) : ''}</span></div>
+      <div class="t2" title="${esc(x.source)}">${esc(x.source || (isCd ? 'empty' : '—'))}</div>
+      ${pending ? `<div class="hint-line">${icon('restore', 12)} after a restart: ${x.config_source ? esc(baseName(x.config_source)) : 'empty'}</div>` : ''}</div>
+    ${isCd ? `<div class="btn-group" style="flex-wrap:nowrap">
+      ${x.source ? `<button class="btn sm" data-eject="${esc(x.target)}" title="Eject the disc">${icon('eject', 13)} Eject</button>` : ''}
+      ${x.source && d.active ? `<button class="btn sm icon" data-eject-more="${esc(x.target)}" title="More eject options">${icon('down', 13)}</button>` : ''}
+      <button class="btn sm" data-cd="${esc(x.target)}">${x.source ? 'Change' : 'Insert…'}</button></div>` : ''}</div>`;
+}
+
+/* One-click eject. If the guest has locked the drive, offer to force it. */
+async function ejectDrive(d, target, opts = {}) {
+  try {
+    const r = await POST(`/api/domains/${d.uuid}/media`, { target, path: '', scope: opts.scope || 'auto', force: !!opts.force });
+    toast(r.live && !r.config ? `Ejected ${target} (back after a restart)` : r.config && !r.live && d.active ? `${target} will be empty after a restart` : `Ejected ${target}`, 'ok');
+    refresh();
+    return r;
+  } catch (e) {
+    if (e.code === 'tray_locked' && !opts.force) {
+      if (await confirmBox('The guest is using this drive', `<b>${esc(d.name)}</b> has locked drive <b>${esc(target)}</b> (the installer or OS is reading from it). Force the disc out anyway? It's like pulling it out of a drive whose eject button is locked — the guest may log an error.`, 'Force eject'))
+        return ejectDrive(d, target, { ...opts, force: true });
+      return null;
+    }
+    toast(e.message, 'bad');
+    return null;
+  }
+}
+
+function ejectMenu(d, target, anchor) {
+  const E = (opts, label) => ({ label, icon: 'eject', run: () => ejectDrive(d, target, opts) });
+  const items = [];
+  if (d.persistent) {
+    items.push(E({ scope: 'live' }, 'Eject now only — back after a restart'));
+    items.push(E({ scope: 'config' }, 'Eject after the next restart only'));
+  }
+  items.push(E({ force: true }, 'Force eject — guest has locked the drive'));
+  menu(anchor, items);
+}
+
+async function ejectAll(d, force = false) {
+  let r;
+  try { r = await POST(`/api/domains/${d.uuid}/media/eject-all`, { scope: 'auto', force }); }
+  catch (e) { toast(e.message, 'bad'); return; }
+  const locked = r.results.filter((x) => !x.ok && x.code === 'tray_locked');
+  const other = r.results.filter((x) => !x.ok && x.code !== 'tray_locked');
+  if (r.ejected) toast(`Ejected ${r.ejected} disc${r.ejected === 1 ? '' : 's'}`, 'ok');
+  else if (!r.results.length) toast('No discs to eject', '');
+  other.forEach((x) => toast(`${x.target}: ${x.error}`, 'bad'));
+  refresh();
+  if (locked.length && !force &&
+      await confirmBox('Drives in use', `The guest has locked ${locked.map((x) => `<b>${esc(x.target)}</b>`).join(', ')}. Force ${locked.length === 1 ? 'it' : 'them'} out anyway?`, 'Force eject'))
+    return ejectAll(d, true);
+}
+
 async function changeMedia(d, target) {
-  const isos = await GET('/api/isos');
+  const lib = await loadIsoLib();
+  const cur = d.disks.find((x) => x.target === target)?.source || '';
+  const scoped = d.active && d.persistent;
   const r = await modal({
-    title: `Change media · ${target}`, submit: 'Apply',
-    body: `<div class="field"><label>ISO image</label><select class="input" name="path"><option value="">— Eject —</option>
-      ${isos.map((i) => `<option value="${esc(i.path)}">${esc(i.pool)} / ${esc(i.name)} (${bytes(i.size)})</option>`).join('')}</select>
-      <div class="help">Upload ISOs on the Storage page.</div></div>`,
-    onSubmit: (v) => POST(`/api/domains/${d.uuid}/media`, { target, path: v.path }),
+    title: `Change media · ${target}`, submit: 'Apply', wide: true,
+    body: `${isoPickerHtml(lib, { selected: cur, noneLabel: '— Eject (empty drive) —' })}
+      ${scoped ? `<div class="field"><label>Apply</label><select class="input" name="scope">
+        <option value="auto">Now and after restarts</option>
+        <option value="live">Now only — back to the saved disc after a restart</option>
+        <option value="config">After the next restart only</option></select></div>` : ''}
+      ${d.active ? `<label class="check"><input type="checkbox" name="force"> Force it, even if the guest has locked the drive</label>` : ''}
+      <p class="faint" style="font-size:12px;margin-top:8px">${d.active ? 'The disc is swapped live. Reboot the guest to boot from it.' : 'Takes effect on next start.'}</p>`,
+    onMount: (f) => mountIsoPicker(f),
+    onSubmit: (v) => POST(`/api/domains/${d.uuid}/media`, { target, path: isoValue(v), scope: v.scope || 'auto', force: !!v.force }),
   });
   if (r) { toast('Media updated', 'ok'); refresh(); }
 }
@@ -550,10 +740,12 @@ async function renderConsole(d, el) {
     rfb.scaleViewport = $('#cw [data-sc="1"]').classList.contains('on');
     rfb.resizeSession = false;
     rfb.background = '#000';
-    rfb.addEventListener('connect', () => { $('#c-status').textContent = 'Connected'; $('#c-dot').className = 'dot running'; rfb.focus(); });
+    // The page may have moved on (tab switch) by the time noVNC fires these: guard the lookups.
+    const status = (text, dot) => { const t = $('#c-status'), d = $('#c-dot'); if (t) t.textContent = text; if (d && dot) d.className = `dot ${dot}`; };
+    rfb.addEventListener('connect', () => { status('Connected', 'running'); rfb.focus(); });
     const me = rfb;
-    rfb.addEventListener('disconnect', (e) => { me._vdDown = true; $('#c-status').textContent = e.detail.clean ? 'Disconnected' : 'Connection lost'; $('#c-dot').className = 'dot crashed'; });
-    rfb.addEventListener('desktopname', (e) => { $('#c-status').textContent = `Connected · ${e.detail.name}`; });
+    rfb.addEventListener('disconnect', (e) => { me._vdDown = true; status(e.detail.clean ? 'Disconnected' : 'Connection lost', 'crashed'); });
+    rfb.addEventListener('desktopname', (e) => { status(`Connected · ${e.detail.name}`); });
     rfb.addEventListener('credentialsrequired', () => { const p = prompt('VNC password'); if (p !== null) rfb.sendCredentials({ password: p }); });
   };
   connect();
@@ -574,9 +766,99 @@ async function renderConsole(d, el) {
   };
 }
 
+/* -------------------------------------------------------------- ISO picker */
+async function loadIsoLib() { S.isoLib = await GET('/api/isolib'); return S.isoLib; }
+
+function isoPickerHtml(lib, { selected = '', noneLabel = 'No ISO (boot from disk / PXE)' } = {}) {
+  const folders = lib.folders.filter((f) => f.count || f.pool.startsWith('iso'));
+  const inLib = lib.isos.find((i) => i.path === selected);
+  const loc = selected && !inLib ? '__path__' : '*';
+  const warn = lib.folders.filter((f) => f.error || f.scan_error);
+  return `<div class="iso-picker" data-selected="${esc(selected)}">
+    <div class="row2">
+      <div class="field"><label>ISO location</label><select class="input" name="iso_loc">
+        <option value="*">All locations (${lib.isos.length} ISO${lib.isos.length === 1 ? '' : 's'})</option>
+        ${folders.map((f) => `<option value="${esc(f.pool)}">${esc(f.path)} (${f.count})</option>`).join('')}
+        <option value="__path__" ${loc === '__path__' ? 'selected' : ''}>Enter a path on the host…</option></select></div>
+      <div class="field" data-iso-img><label>Image</label><select class="input" name="iso"></select></div>
+      <div class="field" data-iso-path hidden><label>Path to the ISO</label><input class="input mono" name="iso_path" list="iso-dl" value="${loc === '__path__' ? esc(selected) : ''}" placeholder="/srv/isos/debian-12.iso">
+        <datalist id="iso-dl">${lib.isos.map((i) => `<option value="${esc(i.path)}">`).join('')}</datalist></div>
+    </div>
+    <div class="iso-links"><a href="#" data-iso-add>${icon('plus', 13)} Add ISO folder…</a><a href="#" data-iso-rescan>${icon('refresh', 13)} Rescan</a>
+      <span class="faint">${lib.isos.length ? '' : 'No ISOs yet — add a folder that holds them, or upload on the Storage page.'}</span></div>
+    ${warn.map((f) => `<div class="iso-warn">${icon('warn', 13)} ${esc(f.path)}: ${esc(f.error || f.scan_error)}</div>`).join('')}
+    <input type="hidden" name="__none" value="${esc(noneLabel)}">
+  </div>`;
+}
+
+function mountIsoPicker(form) {
+  const root = $('.iso-picker', form);
+  if (!root) return;
+  const lib = S.isoLib;
+  const noneLabel = form.__none.value;
+  const fill = () => {
+    const loc = form.iso_loc.value;
+    const isPath = loc === '__path__';
+    $('[data-iso-img]', root).hidden = isPath;
+    $('[data-iso-path]', root).hidden = !isPath;
+    if (isPath) return;
+    const keep = form.iso.value || root.dataset.selected;
+    const list = lib.isos.filter((i) => loc === '*' || i.pool === loc);
+    const opt = (i) => `<option value="${esc(i.path)}" ${i.path === keep ? 'selected' : ''}>${esc(i.name)} · ${bytes(i.size)}</option>`;
+    let html = `<option value="">${esc(noneLabel)}</option>`;
+    if (loc === '*') {
+      const groups = {};
+      list.forEach((i) => (groups[i.folder] ||= []).push(i));
+      html += Object.entries(groups).map(([folder, items]) => `<optgroup label="${esc(folder)}">${items.map(opt).join('')}</optgroup>`).join('');
+    } else html += list.map(opt).join('');
+    form.iso.innerHTML = html;
+  };
+  form.iso_loc.onchange = fill;
+  fill();
+  const rerender = async (selectPool) => {
+    const sel = form.iso_loc.value === '__path__' ? form.iso_path.value : form.iso.value;
+    await loadIsoLib();
+    root.outerHTML = isoPickerHtml(S.isoLib, { selected: sel, noneLabel });
+    mountIsoPicker(form);
+    if (selectPool) { form.iso_loc.value = selectPool; form.iso_loc.onchange(); }
+  };
+  $('[data-iso-rescan]', root).onclick = async (e) => { e.preventDefault(); await rerender(); toast(`Found ${S.isoLib.isos.length} ISO${S.isoLib.isos.length === 1 ? '' : 's'}`, 'ok'); };
+  $('[data-iso-add]', root).onclick = async (e) => {
+    e.preventDefault();
+    const r = await addIsoFolder();
+    if (r) await rerender(r.pool);
+  };
+}
+
+function isoValue(v) {
+  return v.iso_loc === '__path__' ? (v.iso_path || '').trim() : (v.iso || '');
+}
+
+async function addIsoFolder() {
+  const r = await modal({
+    title: 'Add ISO folder', submit: 'Add folder',
+    body: `<p>Point VirtDeck at a folder on the host that holds ISO images — e.g. a download folder or an NFS mount. Files stay where they are; nothing is copied.</p>
+      <div class="field"><label>Folder on the host</label><input class="input mono" name="path" placeholder="/srv/isos" required></div>
+      <label class="check"><input type="checkbox" name="create"> Create the folder if it doesn't exist</label>
+      <div class="help">Registered as an autostarted libvirt storage pool, so it's available after reboots. Removing it from the library never deletes files.</div>`,
+    onSubmit: (v) => POST('/api/isolib/folders', { path: v.path, create: v.create }),
+  });
+  if (r) toast(`Added ${r.pool}`, 'ok');
+  return r;
+}
+
+async function downloadIso(pool) {
+  const r = await modal({ title: 'Download from URL', submit: 'Start download',
+    body: `<p>The server downloads the file directly into <b>${esc(pool)}</b>. Progress appears under Downloads.</p>
+      <div class="field"><label>URL</label><input class="input" name="url" type="url" placeholder="https://cdimage.debian.org/…/debian-12-netinst.iso" required></div>
+      <div class="field"><label>Save as</label><input class="input" name="name" placeholder="Defaults to the file name in the URL"></div>`,
+    onSubmit: (v) => POST(`/api/pools/${enc(pool)}/download`, v) });
+  if (r) { toast('Download started', 'ok'); location.hash = '#/jobs'; }
+}
+
 /* --------------------------------------------------------------- new VM */
 async function createVmWizard() {
-  const [isos, pools, nets, hostBridges] = await Promise.all([GET('/api/isos'), GET('/api/pools'), GET('/api/networks'), GET('/api/hostnet/bridges').catch(() => [])]).catch((e) => { toast(e.message, 'bad'); throw e; });
+  const [lib, pools, nets, hostBridges] = await Promise.all([loadIsoLib(), GET('/api/pools'), GET('/api/networks'), GET('/api/hostnet/bridges').catch(() => [])]).catch((e) => { toast(e.message, 'bad'); throw e; });
   const h = S.host || (await GET('/api/host'));
   const maxMem = Math.floor(h.mem_total / 1048576);
   const activePools = pools.filter((p) => p.active);
@@ -593,9 +875,9 @@ async function createVmWizard() {
         <label><input type="radio" name="os" value="windows"><b>Windows</b><span>SATA, e1000e, Hyper-V</span></label>
         <label><input type="radio" name="os" value="other"><b>Other</b><span>virtio defaults</span></label>
       </div></div>
-      <div class="field"><label>Install media</label><select class="input" name="iso"><option value="">No ISO (boot from disk / PXE)</option>
-        ${isos.map((i) => `<option value="${esc(i.path)}">${esc(i.pool)} / ${esc(i.name)} · ${bytes(i.size)}</option>`).join('')}</select>
-        <div class="help">${isos.length ? '' : 'No ISOs found. '}Upload or download ISOs on the <a href="#/storage" data-x>Storage</a> page.</div></div>
+      <div class="sec-label">Install media</div>
+      ${isoPickerHtml(lib)}
+      <label class="check"><input type="checkbox" name="auto_eject"><span>Eject the ISO automatically when the installer reboots <span class="faint">— so it doesn't start the installer again</span></span></label>
       <div class="row2">
         <div class="field"><label>vCPUs</label><div class="slider-row"><input type="range" name="vcpus" min="1" max="${h.cpus}" value="${Math.min(2, h.cpus)}"><output>${Math.min(2, h.cpus)}</output></div></div>
         <div class="field"><label>Memory</label><div class="slider-row"><input type="range" name="memory" min="512" max="${maxMem}" step="256" value="${Math.min(2048, maxMem)}"><output>${bytes(Math.min(2048, maxMem) * 1048576)}</output></div></div>
@@ -613,18 +895,26 @@ async function createVmWizard() {
         <label><input type="radio" name="firmware" value="bios" checked><b>BIOS</b><span>SeaBIOS, most compatible</span></label>
         <label><input type="radio" name="firmware" value="uefi"><b>UEFI</b><span>OVMF — needed for Win 11</span></label>
       </div></div>
+      <div class="field"><label>If the guest ignores Reboot / Shut down</label><select class="input" name="power_fallback">
+        <option value="ask">Tell me and offer Force (safe default)</option><option value="force">Force reset / power off after 90 s</option></select>
+        <div class="help">Installers and minimal guests often ignore ACPI. VirtDeck always tries the guest agent, ACPI and Ctrl+Alt+Del first.</div></div>
       <label class="check"><input type="checkbox" name="start" checked> Start after creation</label>
       <label class="check"><input type="checkbox" name="autostart"> Start automatically on host boot</label>`,
     onMount: (form) => {
       $$('input[type=range]', form).forEach((r) => (r.oninput = () => (r.nextElementSibling.textContent = r.name === 'memory' ? bytes(r.value * 1048576) : r.value)));
+      mountIsoPicker(form);
       form.os.forEach?.((r) => (r.onchange = () => { if (r.value === 'windows' && r.checked) { form.disk_size.value = Math.max(+form.disk_size.value, 64); form.memory.value = Math.max(+form.memory.value, 4096); form.memory.oninput(); } }));
     },
     onSubmit: (v) => {
       if (!v.name.trim()) throw new Error('Name is required');
-      return POST('/api/domains', { ...v, name: v.name.trim(), vcpus: +v.vcpus, memory: +v.memory, disk_size: +v.disk_size });
+      const iso = isoValue(v);
+      if (v.iso_loc === '__path__' && !iso) throw new Error('Enter the path to the ISO, or pick a location');
+      const { iso_loc, iso_path, __none, ...rest } = v; // eslint-disable-line no-unused-vars
+      return POST('/api/domains', { ...rest, iso, name: v.name.trim(), vcpus: +v.vcpus, memory: +v.memory, disk_size: +v.disk_size })
+        .then((res) => ({ ...res, started: !!v.start }));
     },
   });
-  if (r && r.uuid) { toast('Machine created', 'ok'); location.hash = `#/machines/${r.uuid}${r.start !== false ? '/console' : ''}`; }
+  if (r && r.uuid) { toast('Machine created', 'ok'); location.hash = `#/machines/${r.uuid}${r.started ? '/console' : ''}`; }
 }
 
 /* ---------------------------------------------------------------- storage */
@@ -634,7 +924,9 @@ async function viewStorage(first) {
   if (!S.selPool || !S.pools.find((p) => p.name === S.selPool)) S.selPool = current.params[0] || (S.pools.find((p) => p.name === 'default') || S.pools[0])?.name;
   if (first) {
     $('#view').innerHTML = `<div class="page-head"><div><h1>Storage</h1><div class="sub">Storage pools, disk images and ISOs</div></div><div class="spacer"></div>
-      <button class="btn" id="pool-new">${icon('plus')} New pool</button></div><div id="pools"></div><div id="vols"></div>`;
+      <button class="btn" id="iso-add">${icon('disc', 15)} Add ISO folder</button>
+      <button class="btn" id="pool-new">${icon('plus')} New pool</button></div><div id="isolib"></div><div class="sec-label" style="margin-top:22px">Storage pools</div><div id="pools"></div><div id="vols"></div>`;
+    $('#iso-add').onclick = async () => { if (await addIsoFolder()) refresh(); };
     $('#pool-new').onclick = async () => {
       const r = await modal({ title: 'New directory pool', submit: 'Create pool',
         body: `<div class="field"><label>Name</label><input class="input" name="name" placeholder="isos" required></div>
@@ -643,13 +935,14 @@ async function viewStorage(first) {
       if (r) { toast('Pool created', 'ok'); S.selPool = r.name; refresh(); }
     };
   }
+  await drawIsoLib();
   $('#pools').innerHTML = S.pools.length ? `<div class="pool-grid">${S.pools.map((p) => {
     const u = pct(p.allocation, p.capacity);
     return `<div class="card pool ${p.name === S.selPool ? 'sel' : ''}" data-pool="${esc(p.name)}">
       <div class="top"><div class="ico-box">${icon('disk', 16)}</div><div style="flex:1;min-width:0"><div class="n">${esc(p.name)}</div><div class="faint" style="font-size:12px">${esc(p.type)} · ${p.volumes} volumes</div></div>
         <span class="badge ${p.active ? 'active' : ''}">${p.active ? 'active' : 'inactive'}</span>
         <button class="btn sm icon ghost" data-pm="${esc(p.name)}">${icon('more', 15)}</button></div>
-      <div class="path" title="${esc(p.path)}">${esc(p.path || '')}</div>
+      <div class="path" title="${esc(p.path)}">${esc(p.path || '')}</div>${p.error ? `<div class="iso-warn" style="margin:-6px 0 10px">${icon('warn', 13)} ${esc(p.error)}</div>` : ''}
       <div class="bar ${barColor(u)}"><i style="width:${u}%"></i></div>
       <div class="nums"><span>${bytes(p.allocation)} used</span><span>${bytes(p.available)} free</span></div></div>`;
   }).join('')}</div>` : `<div class="card empty">${icon('disk', 34)}<h3>No storage pools</h3><div>Create a directory pool such as <code>/var/lib/libvirt/images</code>.</div></div>`;
@@ -672,6 +965,33 @@ async function viewStorage(first) {
   await drawVolumes(first);
 }
 
+async function drawIsoLib() {
+  const lib = await loadIsoLib();
+  const el = $('#isolib');
+  if (!el) return;
+  const folders = lib.folders.filter((f) => f.count || f.pool.startsWith('iso'));
+  el.innerHTML = `<div class="card"><div class="card-head"><h3>ISO library</h3><span class="faint" style="font-size:12px">${lib.isos.length} image${lib.isos.length === 1 ? '' : 's'} in ${folders.length} folder${folders.length === 1 ? '' : 's'} · files copied into these folders appear automatically</span><div class="spacer"></div>
+    <button class="btn sm" id="iso-rescan">${icon('refresh', 14)} Rescan</button></div>
+    ${folders.length ? folders.map((f) => `<div class="iso-folder">
+      <div class="iso-folder-head"><div class="ico-box">${icon('disc', 16)}</div>
+        <div style="flex:1;min-width:0"><div class="mono" style="font-size:13px;font-weight:600">${esc(f.path)}</div>
+          <div class="faint" style="font-size:12px">pool ${esc(f.pool)} · ${f.count} ISO${f.count === 1 ? '' : 's'}${f.active ? '' : ' · <span style="color:var(--amber)">inactive</span>'}</div>
+          ${f.error ? `<div class="iso-warn">${icon('warn', 13)} libvirt: ${esc(f.error)}</div>` : ''}${f.scan_error ? `<div class="iso-warn">${icon('warn', 13)} ${esc(f.scan_error)}</div>` : ''}</div>
+        <div class="btn-group"><button class="btn sm" data-iup="${esc(f.pool)}" ${f.active ? '' : 'disabled'}>${icon('upload', 14)} Upload</button>
+          <button class="btn sm" data-idl="${esc(f.pool)}" ${f.active ? '' : 'disabled'}>${icon('link', 14)} From URL</button>
+          ${f.pool !== 'default' ? `<button class="btn sm icon ghost" data-irm="${esc(f.pool)}" title="Remove from library (files are kept)">${icon('x', 14)}</button>` : ''}</div></div>
+      ${f.count ? `<div class="iso-files">${lib.isos.filter((i) => i.pool === f.pool).map((i) => `<span class="iso-file" title="${esc(i.path)}">${icon('disc', 12)} ${esc(i.name)} <span class="faint">${bytes(i.size)}</span>${i.in_drives?.length ? `<button type="button" class="iso-eject" data-ie="${esc(i.path)}" data-in="${esc(i.name)}" title="In a drive of: ${esc(i.in_drives.map((x) => x.name).join(', '))} — click to eject it everywhere">${icon('eject', 11)} ${i.in_drives.length}</button>` : ''}</span>`).join('')}</div>` : ''}
+    </div>`).join('') : `<div class="empty" style="padding:30px">${icon('disc', 30)}<h3>No ISO folders</h3><div>Add a folder on the host that holds ISO images, or upload into a pool below.</div></div>`}</div>`;
+  $('#iso-rescan').onclick = async () => { await drawIsoLib(); toast(`Found ${S.isoLib.isos.length} ISOs`, 'ok'); };
+  $$('[data-iup]', el).forEach((b) => (b.onclick = () => uploadIso({ name: b.dataset.iup }, `/api/pools/${enc(b.dataset.iup)}`)));
+  $$('[data-idl]', el).forEach((b) => (b.onclick = () => downloadIso(b.dataset.idl)));
+  $$('[data-ie]', el).forEach((b) => (b.onclick = () => ejectIsoEverywhere(b.dataset.ie, b.dataset.in)));
+  $$('[data-irm]', el).forEach((b) => (b.onclick = async () => {
+    if (await confirmBox('Remove from ISO library?', `Stop using <b>${esc(b.dataset.irm)}</b>. The folder and its files are <b>not</b> deleted. Machines that use these ISOs keep working.`, 'Remove', false))
+      run(() => api('DELETE', `/api/isolib/folders/${enc(b.dataset.irm)}`), 'Folder removed from library');
+  }));
+}
+
 async function drawVolumes() {
   const p = S.pools.find((x) => x.name === S.selPool);
   const el = $('#vols');
@@ -684,9 +1004,9 @@ async function drawVolumes() {
     ${!p.active ? '<div class="empty">Pool is inactive. Start it from the ⋯ menu.</div>' : vols.length ? `<div class="table-wrap"><table class="t">
       <thead><tr><th>Name</th><th>Format</th><th>Size</th><th class="hide-sm">On disk</th><th class="hide-sm">Used by</th><th></th></tr></thead><tbody>
       ${vols.map((v) => `<tr><td><div class="name-cell"><div class="ico-box">${icon(v.name.toLowerCase().endsWith('.iso') ? 'disc' : 'disk', 15)}</div><div style="min-width:0"><div class="n">${esc(v.name)}</div><div class="s mono" style="font-size:11px">${esc(v.path)}</div></div></div></td>
-        <td><span class="badge">${esc(v.format || '—')}</span></td><td class="num">${bytes(v.capacity)}</td><td class="num hide-sm">${bytes(v.allocation)}</td>
-        <td class="hide-sm">${v.used_by.map((n) => `<span class="badge accent">${esc(n)}</span>`).join(' ') || '<span class="faint">—</span>'}</td>
-        <td class="actions">${v.format === 'qcow2' || v.format === 'raw' ? `<button class="btn sm ghost" data-rs="${esc(v.name)}" data-cap="${v.capacity}">Resize</button>` : ''}
+        <td><span class="badge raw">${esc(v.format || '—')}</span></td><td class="num">${bytes(v.capacity)}</td><td class="num hide-sm">${bytes(v.allocation)}</td>
+        <td class="hide-sm">${v.used_by.map((n) => `<span class="badge accent raw">${esc(n)}</span>`).join(' ') || '<span class="faint">—</span>'}</td>
+        <td class="actions">${v.used_by.length && v.name.toLowerCase().endsWith('.iso') ? `<button class="btn sm" data-ve="${esc(v.path)}" data-vn="${esc(v.name)}" title="Take it out of the machines that have it inserted">${icon('eject', 13)} Eject…</button> ` : ''}${v.format === 'qcow2' || v.format === 'raw' ? `<button class="btn sm ghost" data-rs="${esc(v.name)}" data-cap="${v.capacity}">Resize</button>` : ''}
           <button class="btn sm icon danger" data-vd="${esc(v.name)}" ${v.used_by.length ? 'disabled title="In use"' : ''}>${icon('trash', 14)}</button></td></tr>`).join('')}
       </tbody></table></div>` : `<div class="empty">${icon('disc', 32)}<h3>Empty pool</h3><div>Upload an ISO or create a disk image.</div></div>`}</div>`;
   if (!p.active) return;
@@ -699,15 +1019,9 @@ async function drawVolumes() {
       onSubmit: (v) => POST(`${base}/volumes`, { ...v, size: +v.size }) });
     if (r) { toast('Disk created', 'ok'); refresh(); }
   };
-  $('#v-dl').onclick = async () => {
-    const r = await modal({ title: 'Download from URL', submit: 'Start download',
-      body: `<p>The server downloads the file directly into <b>${esc(p.name)}</b>. Progress appears under Downloads.</p>
-        <div class="field"><label>URL</label><input class="input" name="url" type="url" placeholder="https://cdimage.debian.org/…/debian-12-netinst.iso" required></div>
-        <div class="field"><label>Save as</label><input class="input" name="name" placeholder="Defaults to the file name in the URL"></div>`,
-      onSubmit: (v) => POST(`${base}/download`, v) });
-    if (r) { toast('Download started', 'ok'); location.hash = '#/jobs'; }
-  };
+  $('#v-dl').onclick = () => downloadIso(p.name);
   $('#v-up').onclick = () => uploadIso(p, base);
+  $$('[data-ve]', el).forEach((b) => (b.onclick = () => ejectIsoEverywhere(b.dataset.ve, b.dataset.vn)));
   $$('[data-vd]', el).forEach((b) => (b.onclick = async () => {
     if (await confirmBox('Delete volume?', `Permanently delete <b>${esc(b.dataset.vd)}</b>? This cannot be undone.`, 'Delete'))
       run(() => api('DELETE', `${base}/volumes/${enc(b.dataset.vd)}`), 'Volume deleted');
@@ -770,6 +1084,147 @@ async function viewJobs(first) {
   $$('[data-jc]').forEach((b) => (b.onclick = () => run(() => api('DELETE', `/api/jobs/${b.dataset.jc}`))));
 }
 
+/* ------------------------------------------------- eject an ISO everywhere */
+async function ejectIsoEverywhere(path, name) {
+  const lib = await loadIsoLib();
+  const drives = lib.isos.find((i) => i.path === path)?.in_drives || [];
+  if (!drives.length) { toast(`${name} isn't inserted in any machine`); refresh(); return; }
+  const r = await modal({
+    title: `Eject ${name}`, submit: 'Eject everywhere',
+    body: `<p>This image is in a drive of ${drives.length === 1 ? 'this machine' : 'these machines'}:</p>
+      <ul class="plain">${drives.map((x) => `<li><b>${esc(x.name)}</b> <span class="faint">drive ${esc(x.target)}${x.active ? ' · running' : ''}</span></li>`).join('')}</ul>
+      <label class="check"><input type="checkbox" name="force"> Force, even if a guest has locked its drive</label>`,
+    onSubmit: async (v) => {
+      const res = await POST('/api/isolib/eject', { path, scope: 'auto', force: !!v.force });
+      if (res.failed) throw new Error(`Ejected ${res.ejected}, but not from: ${res.results.filter((x) => !x.ok).map((x) => `${x.name} (${x.target}) — ${x.error}`).join('; ')}`);
+      return res;
+    },
+  });
+  if (r) { toast(`Ejected from ${r.ejected} drive${r.ejected === 1 ? '' : 's'}`, 'ok'); refresh(); }
+}
+
+/* -------------------------------------------------------------------- USB */
+function usbBadges(u) {
+  return `${u.live ? '<span class="badge running" title="Plugged into the running machine">attached</span>' : ''}`
+    + `${u.config ? `<span class="badge accent" title="In the saved configuration: connected at every start${u.startup === 'optional' ? ' (when plugged in)' : ''}">saved</span>` : ''}`
+    + `${!u.present ? '<span class="badge paused" title="Not plugged into the host right now">not plugged in</span>' : ''}`;
+}
+
+function usbCardHtml(d) {
+  const list = d.usb || [];
+  return `<div class="card mt"><div class="card-head"><h3>USB devices</h3><div class="spacer"></div>
+    <button class="btn sm" data-usb-add>${icon('plus', 14)} Add device</button></div>
+    <div class="card-body" style="padding-top:4px;padding-bottom:4px"><div class="list">
+    ${list.map((u, i) => `<div class="list-item"><div class="ico-box">${icon('usb', 16)}</div>
+      <div class="grow"><div class="t1">${esc(u.label || 'USB device')} <span class="faint mono" style="font-weight:400;font-size:12px">${esc(u.id)}</span></div>
+        <div class="usb-badges">${usbBadges(u)}</div></div>
+      <button class="btn sm" data-usb-rm="${i}">Detach</button></div>`).join('') || '<div class="list-item faint">No USB devices shared with this machine</div>'}
+    </div></div></div>`;
+}
+
+async function usbDetach(d, u) {
+  if (!u) return;
+  const r = await modal({
+    title: `Detach ${u.label || u.id}`, submit: 'Detach', danger: !!u.live,
+    body: `<p>${u.live ? `Unplug it from <b>${esc(d.name)}</b> now. If the guest is using it (a mounted flash drive, say), unmount or eject it there first or you may lose data.` : `Stop sharing it with <b>${esc(d.name)}</b>.`}</p>
+      ${u.live && u.config ? '<label class="check"><input type="checkbox" name="keep"> Keep it assigned for the next start</label>' : ''}`,
+    onSubmit: (v) => POST(`/api/domains/${d.uuid}/usb/detach`, {
+      vendor: u.vendor, product: u.product, bus: u.live ? u.bus : null, device: u.live ? u.device : null,
+      scope: v.keep ? 'live' : 'auto' }),
+  });
+  if (r) { toast('USB device detached', 'ok'); refresh(); }
+}
+
+/* Share a host USB device with a machine. Give `vm` (from a machine page → pick the
+   device) or `dev` (from the USB page → pick the machine). */
+async function usbShare({ vm = null, dev = null } = {}) {
+  let usb, doms;
+  try { [usb, doms] = await Promise.all([GET('/api/usb'), vm ? Promise.resolve([vm]) : GET('/api/domains')]); }
+  catch (e) { toast(e.message, 'bad'); return; }
+  if (!usb.supported) { toast(`This connection can't list USB devices: ${usb.error}`, 'bad'); return; }
+  let devs = dev ? usb.devices.filter((x) => x.name === dev.name) : usb.devices.filter((x) => !x.hub);
+  if (vm) devs = devs.filter((x) => !x.used_by.some((u) => u.uuid === vm.uuid));
+  if (!devs.length) { toast(dev ? 'That device is no longer connected' : 'No other USB devices are connected to the host', ''); return; }
+  if (!doms.length) { toast('Create a machine first', ''); return; }
+  const note = (x, uuid) => {
+    const live = x.used_by.filter((u) => u.live && u.uuid !== uuid);
+    const saved = x.used_by.filter((u) => !u.live && u.uuid !== uuid);
+    return live.length ? ` — in use by ${live.map((u) => u.name).join(', ')}` : saved.length ? ` — saved in ${saved.map((u) => u.name).join(', ')}` : '';
+  };
+  const curDev = (f) => (devs.length === 1 && dev ? devs[0] : devs[+f.dev.value]);
+  const curVm = (f) => vm || doms.find((m) => m.uuid === f.vm.value);
+  const sync = (f) => {
+    const m = curVm(f), x = curDev(f);
+    $('[data-scope]', f).hidden = !(m.active && m.persistent);
+    const holders = x.used_by.filter((u) => u.live && u.uuid !== m.uuid);
+    $('[data-move]', f).hidden = !(holders.length && m.active);
+    $('[data-holder]', f).textContent = holders.map((u) => u.name).join(', ');
+    $('[data-hint]', f).textContent = m.active ? 'The guest sees it appear like a newly plugged-in device.' : 'Saved: it connects the next time the machine starts.';
+  };
+  const r = await modal({
+    title: dev ? `Share ${dev.label}` : `Add a USB device to ${vm.name}`, submit: 'Share',
+    body: `${dev ? `<div class="field"><label>Device</label><div class="static">${icon('usb', 14)} <b>${esc(devs[0].label)}</b> <span class="faint mono">${esc(devs[0].id)}</span></div></div>`
+      : `<div class="field"><label>Device</label><select class="input" name="dev">${devs.map((x, i) => `<option value="${i}">${esc(x.label)} · ${esc(x.id)} · port ${esc(x.port || `${x.bus}-${x.device}`)}${esc(note(x, vm?.uuid))}</option>`).join('')}</select></div>`}
+      ${vm ? `<div class="field"><label>Machine</label><div class="static">${icon('vm', 14)} <b>${esc(vm.name)}</b></div></div>`
+      : `<div class="field"><label>Machine</label><select class="input" name="vm">${[...doms].sort((a, b) => b.active - a.active).map((m) => `<option value="${m.uuid}">${esc(m.name)}${m.active ? '' : ' (stopped)'}</option>`).join('')}</select></div>`}
+      <div class="field" data-scope hidden><label>Apply</label><select class="input" name="scope">
+        <option value="auto">Now and at every start</option><option value="live">Now only</option><option value="config">At the next start only</option></select></div>
+      <label class="check" data-move hidden><input type="checkbox" name="move"><span>Take it from <b data-holder></b> <span class="faint">— unplugs it there first; that machine keeps its saved setting</span></span></label>
+      <div class="help" data-hint></div>
+      <div class="help" style="margin-top:6px">A physical device can serve one running machine at a time. Don't share a disk the host has mounted.</div>`,
+    onMount: (f) => { sync(f); ['dev', 'vm'].forEach((n) => f[n]?.addEventListener('change', () => sync(f))); },
+    onSubmit: (v, f) => {
+      const m = curVm(f), x = curDev(f);
+      return POST(`/api/domains/${m.uuid}/usb`, {
+        vendor: x.vendor, product: x.product, bus: x.bus, device: x.device,
+        scope: $('[data-scope]', f).hidden ? 'auto' : v.scope, move: !!v.move && !$('[data-move]', f).hidden,
+      }).catch((e) => { if (e.code === 'usb_busy') { $('[data-move]', f).hidden = false; } throw e; });
+    },
+  });
+  if (r) {
+    toast(`${r.live ? 'Attached' : 'Saved for the next start'}${r.moved_from?.length ? ` (taken from ${r.moved_from.join(', ')})` : ''}`, 'ok');
+    if (r.config_skipped) toast(`Not saved for the next start: ${r.config_skipped}.`, 'bad');
+    refresh();
+  }
+}
+
+async function viewUsb(first) {
+  S.usb = await GET('/api/usb');
+  S.usbCount = S.usb.devices.filter((x) => !x.hub).length;
+  renderNav();
+  if (first) {
+    $('#view').innerHTML = `<div class="page-head"><div><h1>USB devices</h1><div class="sub">Plugged into this host — share them with your machines</div></div><div class="spacer"></div>
+      <label class="check" style="margin:0"><input type="checkbox" id="usb-hubs" ${S.usbHubs ? 'checked' : ''}> Show hubs</label></div>
+      <div class="card" id="live"></div>
+      <p class="faint" style="font-size:12px;margin-top:10px">Devices are shared by vendor and product ID, so a saved assignment reconnects after the device is unplugged and plugged back in. A physical device can serve one running machine at a time.</p>`;
+    $('#usb-hubs').onchange = (e) => { S.usbHubs = e.target.checked; drawUsb(); };
+  }
+  drawUsb();
+}
+
+function drawUsb() {
+  const el = $('#live');
+  if (!el) return;
+  const r = S.usb;
+  if (!r.supported) { el.innerHTML = `<div class="empty">${icon('usb', 34)}<h3>USB devices aren't available</h3><div>${esc(r.error || 'libvirt did not report any USB devices.')}</div></div>`; return; }
+  const list = r.devices.filter((x) => S.usbHubs || !x.hub);
+  el.innerHTML = list.length ? `<div class="table-wrap"><table class="t"><thead><tr><th>Device</th><th class="hide-sm">Port</th><th>Shared with</th><th></th></tr></thead><tbody>
+    ${list.map((x, i) => `<tr><td><div class="name-cell"><div class="ico-box">${icon('usb', 16)}</div><div style="min-width:0"><div class="n">${esc(x.label)}${x.hub ? ' <span class="badge">hub</span>' : ''}</div><div class="s mono" style="font-size:11px">${esc(x.id)}</div></div></div></td>
+      <td class="hide-sm mono" style="font-size:12px">${esc(x.port || '')} <span class="faint">bus ${x.bus} · dev ${x.device}</span></td>
+      <td>${x.used_by.map((u) => `<span class="badge ${u.live ? 'running' : 'accent'}" style="text-transform:none" title="${u.live ? 'Attached to the running machine' : 'Saved in its configuration; not attached right now'}">${esc(u.name)}${u.live ? '' : ' · saved'}</span>`).join(' ') || '<span class="faint">—</span>'}</td>
+      <td class="actions"><button class="btn sm" data-us="${i}">Share…</button>${x.used_by.length ? ` <button class="btn sm icon ghost" data-um="${i}" title="More">${icon('more', 15)}</button>` : ''}</td></tr>`).join('')}
+    </tbody></table></div>`
+    : `<div class="empty">${icon('usb', 34)}<h3>No USB devices</h3><div>Plug a device into the host and it shows up here.</div></div>`;
+  $$('[data-us]', el).forEach((b) => (b.onclick = () => usbShare({ dev: list[+b.dataset.us] })));
+  $$('[data-um]', el).forEach((b) => (b.onclick = () => {
+    const x = list[+b.dataset.um];
+    menu(b, x.used_by.map((u) => ({
+      label: `Detach from ${u.name}`, icon: 'x',
+      run: () => usbDetach({ uuid: u.uuid, name: u.name }, { vendor: x.vendor, product: x.product, bus: x.bus, device: x.device, live: u.live, config: u.config, label: x.label, id: x.id }),
+    })));
+  }));
+}
+
 /* -------------------------------------------------------------- networks */
 async function viewNetworks(first) {
   S.networks = await GET('/api/networks');
@@ -782,7 +1237,7 @@ async function viewNetworks(first) {
   $('#live').innerHTML = S.networks.length ? `<div class="table-wrap"><table class="t"><thead><tr><th>Name</th><th>State</th><th>Mode</th><th>Bridge</th><th class="hide-sm">Address</th><th class="hide-sm">DHCP range</th><th></th></tr></thead><tbody>
     ${S.networks.map((n) => `<tr><td><div class="name-cell"><div class="ico-box">${icon('net', 15)}</div><div><div class="n">${esc(n.name)}</div><div class="s">${n.autostart ? 'autostart' : 'manual start'}</div></div></div></td>
       <td><span class="badge ${n.active ? 'active' : ''}">${n.active ? 'active' : 'inactive'}</span></td>
-      <td><span class="badge accent">${esc(n.mode)}</span></td><td class="mono">${esc(n.bridge || '—')}</td>
+      <td><span class="badge accent raw">${esc(n.mode)}</span></td><td class="mono">${esc(n.bridge || '—')}</td>
       <td class="mono hide-sm">${n.address ? `${esc(n.address)}/${esc(n.netmask)}` : '—'}</td><td class="mono hide-sm">${esc(n.dhcp || '—')}</td>
       <td class="actions"><button class="btn sm" data-ls="${esc(n.name)}" ${n.active && n.address ? '' : 'disabled'}>Leases</button> <button class="btn sm icon ghost" data-nm="${esc(n.name)}">${icon('more', 15)}</button></td></tr>`).join('')}
     </tbody></table></div>` : `<div class="empty">${icon('net', 34)}<h3>No networks</h3><div>Create a NAT network so guests can reach the internet.</div></div>`;
@@ -934,7 +1389,7 @@ function drawHostNet() {
   const top = links.filter((l) => !l.master || !links.find((x) => x.name === l.master));
   const order = (a, b) => (a.protected - b.protected) || a.name.localeCompare(b.name);
   const row = (l, depth) => {
-    const owner = l.libvirt_network ? `<span class="badge accent">libvirt: ${esc(l.libvirt_network)}</span>`
+    const owner = l.libvirt_network ? `<span class="badge accent raw">libvirt: ${esc(l.libvirt_network)}</span>`
       : managed.has(l.name) ? '<span class="badge running">VirtDeck</span>'
       : l.name.startsWith('vnet') ? '<span class="badge">VM port</span>'
       : l.protected ? '<span class="badge">system</span>' : '';
@@ -946,7 +1401,7 @@ function drawHostNet() {
       <td class="mono hide-sm" style="font-size:12px">${esc(l.mac || '')}</td>
       <td class="num hide-sm">${l.mtu}</td>
       <td>${l.addresses.filter((a) => !a.address.startsWith('fe80')).map((a) => `<span class="ip" title="${a.dynamic ? 'dynamic' : 'static'}">${esc(a.address)}</span>`).join('') || '<span class="faint">—</span>'}</td>
-      <td class="hide-sm">${owner}${memberOf[l.name] && !l.master ? ` <span class="badge paused">→ ${esc(memberOf[l.name])}</span>` : ''}</td>
+      <td class="hide-sm">${owner}${memberOf[l.name] && !l.master ? ` <span class="badge paused raw">→ ${esc(memberOf[l.name])}</span>` : ''}</td>
       <td class="actions">${canAct && !disabled ? `<button class="btn sm" data-bridgeit="${esc(l.name)}">${icon('bridge', 14)} Bridge it</button> <button class="btn sm ghost" data-cfg="${esc(l.name)}">Configure</button>` : ''}</td></tr>
       ${(byMaster[l.name] || []).sort(order).map((c) => row(c, depth + 1)).join('')}`;
   };
@@ -1190,7 +1645,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
   pollTimer = setInterval(() => {
     if ($('.modal-back') || $('.menu')) return; // don't disturb open dialogs
     const tab = current?.params?.[1];
-    if (current?.name === 'machines' && ['console', 'xml', 'settings'].includes(tab)) return;
+    if (current?.name === 'machines' && ['console', 'xml', 'settings'].includes(tab)) return pollPower();
     refresh();
   }, 3000);
 })();

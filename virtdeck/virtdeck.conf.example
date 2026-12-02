@@ -5,17 +5,25 @@
 # libvirt connection. qemu:///system manages system-wide VMs.
 LIBVIRT_URI=qemu:///system
 
-# Address:port for the web UI. Use 127.0.0.1:8080 if you put it behind a reverse proxy.
-BIND=0.0.0.0:8080
+# Address:port for the web UI (default port 9090).
+# Behind a reverse proxy use e.g. 127.0.0.1:9090 together with TLS=off.
+BIND=0.0.0.0:9090
 
 # Unprivileged account the service drops to (must be in the 'libvirt' group).
 RUN_AS=virtdeck
 
-# Optional built-in TLS. When both are set, cookies are marked Secure.
+# TLS for the web UI:
+#   self-signed  (default) a certificate is generated in /etc/virtdeck/tls on first start
+#                and renewed automatically; browsers warn once — compare the fingerprint
+#                printed by `python -m virtdeck.tls` / the installer.
+#   off          plain HTTP (only behind a TLS-terminating reverse proxy, or on a trusted LAN)
+# Setting CERTFILE + KEYFILE uses your own certificate instead (e.g. from Let's Encrypt).
+TLS=self-signed
 #CERTFILE=/etc/virtdeck/tls/cert.pem
 #KEYFILE=/etc/virtdeck/tls/key.pem
 
 # Set this to 1 if TLS is terminated by a reverse proxy in front of VirtDeck.
+# (With VirtDeck's own TLS, secure cookies are switched on automatically.)
 SECURE_COOKIES=0
 
 # Host network management (bridges/bonds/VLANs). Runs a small root helper

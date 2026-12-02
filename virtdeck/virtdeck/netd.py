@@ -38,7 +38,6 @@ CONF = os.environ.get("VIRTDECK_NETCONF", "/etc/virtdeck/network.json")
 RUNDIR = os.environ.get("VIRTDECK_RUNDIR", "/run/virtdeck")
 SOCK = os.path.join(RUNDIR, "netd.sock")
 PENDING = os.path.join(RUNDIR, "net-pending.json")
-DHCPCD_CONF = "/etc/dhcpcd.conf"
 BEGIN, END = "# BEGIN virtdeck (managed — do not edit)", "# END virtdeck"
 
 
@@ -70,6 +69,40 @@ def save_json(path: str, data: dict, mode=0o640) -> None:
     os.replace(tmp, path)
 
 
+# ------------------------------------------------- host integration (paths)
+# VIRTDECK_SYSROOT lets the tests point these at a scratch directory.
+SYSROOT = os.environ.get("VIRTDECK_SYSROOT", "")
+DHCPCD_CONF = SYSROOT + "/etc/dhcpcd.conf"
+NM_DIR = SYSROOT + "/etc/NetworkManager"
+NM_CONF = NM_DIR + "/conf.d/90-virtdeck.conf"
+NETWORKD_DIR = SYSROOT + "/etc/systemd/network"
+NETWORKD_FILE = NETWORKD_DIR + "/00-virtdeck-unmanaged.network"
+RESOLV = SYSROOT + "/etc/resolv.conf"
+
+
+def _run(cmd: list[str], timeout: int = 15) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"{cmd[0]}: {e}")
+        return None
+
+
+def is_systemd() -> bool:
+    return os.path.isdir("/run/systemd/system")
+
+
+def nm_running() -> bool:
+    if not shutil.which("nmcli"):
+        return False
+    r = _run(["nmcli", "-t", "-f", "RUNNING", "general"], 10)
+    return bool(r and r.returncode == 0 and r.stdout.strip() == "running")
+
+
+def networkd_running() -> bool:
+    return os.path.isdir("/run/systemd/netif") and bool(shutil.which("networkctl"))
+
+
 # -------------------------------------------------------------- DHCP clients
 def _client() -> str | None:
     for c in ("udhcpc", "dhcpcd", "dhclient"):
@@ -80,6 +113,11 @@ def _client() -> str | None:
 
 def _pidfile(iface: str) -> str:
     return os.path.join(RUNDIR, f"dhcp-{iface}.pid")
+
+
+def _unit(iface: str) -> str:
+    # Interface names are validated (A-Z a-z 0-9 . _ -), all legal in unit names.
+    return f"virtdeck-dhcp-{iface}.service"
 
 
 def _alive(pid: int) -> bool:
@@ -101,33 +139,51 @@ def _dhcpcd_master() -> bool:
 
 
 def dhcp_start(iface: str) -> None:
+    c = _client()
+    if c is None:
+        raise NetError("no DHCP client found (install dhcpcd, udhcpc/busybox or dhclient)")
+    if is_systemd() and shutil.which("systemd-run"):
+        # Own transient unit, so restarting virtdeck.service doesn't kill the DHCP client.
+        unit = _unit(iface)
+        r = _run(["systemctl", "is-active", "--quiet", unit])
+        if r and r.returncode == 0:
+            return
+        fg = {"udhcpc": ["udhcpc", "-f", "-R", "-i", iface, "-x", f"hostname:{socket.gethostname()}"],
+              "dhcpcd": ["dhcpcd", "-B", "-q", iface],
+              "dhclient": ["dhclient", "-d", iface]}[c]
+        _run(["systemctl", "reset-failed", unit])
+        r = _run(["systemd-run", f"--unit={unit}", "--collect", "--quiet",
+                  f"--description=VirtDeck DHCP client for {iface}",
+                  "-p", "Restart=on-failure", "-p", "RestartSec=5", *fg], 30)
+        if r and r.returncode != 0:
+            log(f"dhcp start on {iface}: {r.stderr.strip()}")
+        return
     pf = _pidfile(iface)
     try:
         if _alive(int(open(pf).read().strip())):
             return
     except (OSError, ValueError):
         pass
-    c = _client()
     if c == "udhcpc":
         cmd = ["udhcpc", "-b", "-R", "-i", iface, "-p", pf, "-x", f"hostname:{socket.gethostname()}"]
     elif c == "dhcpcd":
         cmd = ["dhcpcd", "-b", "-q", iface]  # joins a running master dhcpcd, else starts a per-iface one
-    elif c == "dhclient":
-        cmd = ["dhclient", "-nw", "-pf", pf, iface]
     else:
-        raise NetError("no DHCP client found (install udhcpc/busybox, dhcpcd or dhclient)")
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if r.returncode != 0:
+        cmd = ["dhclient", "-nw", "-pf", pf, iface]
+    r = _run(cmd, 30)
+    if r and r.returncode != 0:
         log(f"dhcp start on {iface}: {r.stderr.strip()}")
 
 
 def dhcp_stop(iface: str) -> None:
     c = _client()
+    if is_systemd() and shutil.which("systemctl"):
+        _run(["systemctl", "stop", _unit(iface)])
     pf = _pidfile(iface)
     if c == "dhcpcd":
-        subprocess.run(["dhcpcd", "-x", iface], capture_output=True, timeout=15)
+        _run(["dhcpcd", "-x", iface])
     elif c == "dhclient":
-        subprocess.run(["dhclient", "-r", "-pf", pf, iface], capture_output=True, timeout=15)
+        _run(["dhclient", "-r", "-pf", pf, iface])
     try:
         pid = int(open(pf).read().strip())
         os.kill(pid, signal.SIGTERM)
@@ -161,10 +217,11 @@ def kill_dhcp_on(iface: str) -> list[list[str]]:
         except OSError:
             pass
     if _client() == "dhcpcd" and _dhcpcd_master():
-        subprocess.run(["dhcpcd", "-x", iface], capture_output=True, timeout=15)
+        _run(["dhcpcd", "-x", iface])
     return killed
 
 
+# ------------------------------------------- keep other network managers away
 def dhcpcd_deny(ifaces: list[str]) -> None:
     if not os.path.exists(DHCPCD_CONF):
         return
@@ -175,13 +232,89 @@ def dhcpcd_deny(ifaces: list[str]) -> None:
     with open(DHCPCD_CONF, "w") as f:
         f.write(text)
     if _dhcpcd_master():
-        subprocess.run(["dhcpcd", "-n"], capture_output=True, timeout=15)
+        _run(["dhcpcd", "-n"])
 
 
-def write_resolv(servers: list[str]) -> None:
+def _write_or_remove(path: str, body: str | None) -> bool:
+    """Returns True if the file changed."""
+    try:
+        old = open(path).read()
+    except OSError:
+        old = None
+    if body == old:
+        return False
+    if body is None:
+        os.unlink(path)
+    else:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(body)
+    return True
+
+
+def _nm_listed() -> list[str]:
+    try:
+        m = re.search(r"^match-device=(.*)$", open(NM_CONF).read(), flags=re.M)
+    except OSError:
+        return []
+    return [x.split(":", 1)[1] for x in re.split(r"[,;]", m.group(1)) if x.startswith("interface-name:")] if m else []
+
+
+def nm_unmanage(ifaces: list[str]) -> None:
+    """Tell NetworkManager to leave VirtDeck's interfaces alone (persistently + right now)."""
+    if not os.path.isdir(NM_DIR):
+        return
+    before = set(_nm_listed())
+    body = None
+    if ifaces:
+        body = ("# Managed by VirtDeck: these interfaces are configured by VirtDeck, not NetworkManager.\n"
+                "[device-90-virtdeck-unmanaged]\n"
+                f"match-device={','.join('interface-name:' + i for i in ifaces)}\n"
+                "managed=0\n")
+    changed = _write_or_remove(NM_CONF, body)
+    if nm_running():
+        for i in ifaces:
+            _run(["nmcli", "device", "set", i, "managed", "no"])
+        for i in sorted(before - set(ifaces)):
+            _run(["nmcli", "device", "set", i, "managed", "yes"])
+        if changed:
+            _run(["nmcli", "general", "reload", "conf"])
+
+
+def networkd_unmanage(ifaces: list[str]) -> None:
+    """Make systemd-networkd (incl. netplan-generated config) ignore VirtDeck's interfaces."""
+    if not os.path.isdir(NETWORKD_DIR):
+        return
+    body = None
+    if ifaces:
+        body = ("# Managed by VirtDeck: these interfaces are configured by VirtDeck, not systemd-networkd.\n"
+                "# Sorts before other .network files (e.g. netplan's 10-*), so it wins the match.\n"
+                f"[Match]\nName={' '.join(ifaces)}\n\n[Link]\nUnmanaged=yes\n")
+    if _write_or_remove(NETWORKD_FILE, body) and networkd_running():
+        _run(["networkctl", "reload"])
+
+
+def unmanage(dhcpcd_list: list[str], all_list: list[str]) -> None:
+    dhcpcd_deny(dhcpcd_list)
+    nm_unmanage(all_list)
+    networkd_unmanage(all_list)
+
+
+def write_resolv(servers: list[str], iface: str | None = None) -> None:
+    # systemd-resolved: /etc/resolv.conf is a symlink to its stub — configure the link instead.
+    try:
+        target = os.readlink(RESOLV)
+    except OSError:
+        target = ""
+    if "systemd" in target and iface and shutil.which("resolvectl"):
+        _run(["resolvectl", "dns", iface, *servers])
+        _run(["resolvectl", "domain", iface, "~."])
+        return
     body = "# Generated by VirtDeck\n" + "".join(f"nameserver {s}\n" for s in servers)
     try:
-        with open("/etc/resolv.conf", "w") as f:
+        if os.path.islink(RESOLV):
+            os.unlink(RESOLV)  # e.g. resolvconf's symlink: replace, don't write through it
+        with open(RESOLV, "w") as f:
             f.write(body)
     except OSError as e:
         log(f"resolv.conf: {e}")
@@ -217,8 +350,10 @@ class Executor:
                     with open(f"/proc/sys/{s[1]}", "w") as f:
                         f.write(s[2])
                 elif kind == "resolv":
-                    write_resolv(s[1])
-                elif kind == "dhcpcd_deny":
+                    write_resolv(s[1], s[2] if len(s) > 2 else None)
+                elif kind == "unmanage":
+                    unmanage(s[1], s[2])
+                elif kind == "dhcpcd_deny":  # plans from older versions
                     dhcpcd_deny(s[1])
             except (NetError, OSError, subprocess.TimeoutExpired) as e:
                 errors.append(str(e))
@@ -479,9 +614,21 @@ def set_pdeathsig() -> None:
         pass
 
 
-def run_child(user: str) -> None:
+def run_child(user: str, parent: int | None = None) -> None:
     """Started by run.py (as root) before it drops privileges and execs gunicorn."""
     set_pdeathsig()
+    if parent is not None:
+        if os.getppid() != parent:
+            os._exit(0)  # the web app died before we armed PDEATHSIG — don't linger as an orphan
+
+        def watchdog():
+            # Belt and braces: some kernels/sandboxes never deliver PDEATHSIG.
+            while True:
+                time.sleep(2)
+                if os.getppid() != parent:
+                    log("web app exited — stopping network helper")
+                    os._exit(0)
+        threading.Thread(target=watchdog, daemon=True, name="parent-watchdog").start()
     try:
         pw = pwd.getpwnam(user)
         allowed, gid = {0, pw.pw_uid}, pw.pw_gid
@@ -498,6 +645,25 @@ def boot() -> int:
     cfg = load_committed()
     if not cfg.get("interfaces"):
         return 0
+    # Early at boot (systemd runs us before network-pre.target) udev may still be
+    # naming NICs: wait briefly for every physical device the config refers to.
+    virtual = {i["name"] for i in cfg["interfaces"] if i.get("type") in hostnet.VIRTUAL}
+    needed = set()
+    for i in cfg["interfaces"]:
+        needed.update(i.get("members", []))
+        if i.get("parent"):
+            needed.add(i["parent"])
+        if i.get("type") == "ethernet":
+            needed.add(i["name"])
+    needed -= virtual
+    deadline = time.time() + float(os.environ.get("VIRTDECK_BOOT_WAIT", "30"))
+    while True:
+        missing = sorted(n for n in needed if not os.path.exists(f"/sys/class/net/{n}"))
+        if not missing or time.time() > deadline:
+            break
+        time.sleep(0.5)
+    if missing:
+        log(f"boot: interfaces still missing after waiting: {', '.join(missing)} — applying the rest")
     try:
         live = hostnet.read_state()
         new = hostnet.normalize(cfg, live, cfg)

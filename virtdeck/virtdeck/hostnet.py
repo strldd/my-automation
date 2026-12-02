@@ -315,7 +315,7 @@ def plan(prev: dict, new: dict, live: dict) -> list[tuple]:
     """Return steps to go from `prev` (last applied VirtDeck config) to `new` on the `live` host.
 
     Steps: ("ip", [args...]) | ("dhcp", iface, "start"|"stop") | ("kill_dhcp", iface)
-           | ("sysctl", key, value) | ("resolv", [servers]) | ("dhcpcd_deny", [ifaces])
+           | ("sysctl", key, value) | ("resolv", [servers], iface) | ("unmanage", [dhcpcd], [all])
     """
     L = {l["name"]: l for l in live["links"]}
     P = {i["name"]: i for i in prev.get("interfaces", [])}
@@ -346,8 +346,11 @@ def plan(prev: dict, new: dict, live: dict) -> list[tuple]:
                 ip("addr", "flush", "dev", name, "scope", "global")
 
     # Members must not run their own DHCP clients or keep addresses.
+    # dhcpcd's denyinterfaces: members + statically addressed (a master dhcpcd may still serve our DHCP ifaces).
     deny = sorted(set(new_members) | {i["name"] for i in new.get("interfaces", []) if i["ipv4"]["method"] == "static"})
-    steps.append(("dhcpcd_deny", deny))
+    # NetworkManager / systemd-networkd: everything VirtDeck configures, plus enslaved ports.
+    owned = sorted(set(new_members) | {i["name"] for i in new.get("interfaces", [])})
+    steps.append(("unmanage", deny, owned))
 
     recreated: set[str] = set()
     # 2. Create / update in dependency order.
@@ -463,9 +466,10 @@ def plan(prev: dict, new: dict, live: dict) -> list[tuple]:
             if it["ipv6"].get("gateway"):
                 ip("-6", "route", "replace", "default", "via", it["ipv6"]["gateway"], "dev", name)
 
-    dns = [d for i in new.get("interfaces", []) if i["ipv4"]["method"] == "static" for d in i.get("dns", [])]
+    with_dns = [i for i in new.get("interfaces", []) if i["ipv4"]["method"] == "static" and i.get("dns")]
+    dns = [d for i in with_dns for d in i["dns"]]
     if dns:
-        steps.append(("resolv", list(dict.fromkeys(dns))[:3]))
+        steps.append(("resolv", list(dict.fromkeys(dns))[:3], with_dns[0]["name"]))
     return steps
 
 
@@ -482,6 +486,9 @@ def describe(steps: list[tuple]) -> list[str]:
             out.append(f"sysctl -w {s[1].replace('/', '.')}={s[2]}")
         elif s[0] == "resolv":
             out.append("# /etc/resolv.conf: " + ", ".join(s[1]))
+        elif s[0] == "unmanage":
+            if s[2]:
+                out.append("# NetworkManager / systemd-networkd / dhcpcd: leave " + " ".join(s[2]) + " to VirtDeck")
         elif s[0] == "dhcpcd_deny":
             if s[1]:
                 out.append("# dhcpcd.conf: denyinterfaces " + " ".join(s[1]))

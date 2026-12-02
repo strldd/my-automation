@@ -1,0 +1,21 @@
+[Unit]
+Description=VirtDeck host network configuration (bridges, bonds, VLANs)
+Documentation=file:///opt/virtdeck/README.md
+# Run before the network managers and libvirt, so VMs set to autostart on a
+# VirtDeck bridge find it in place. NetworkManager/systemd-networkd are told to
+# leave these interfaces alone by files VirtDeck keeps in /etc.
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service
+Wants=network-pre.target
+Before=network-pre.target network.target libvirtd.service virtqemud.service virtnetworkd.service shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/etc/virtdeck/network.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/virtdeck/venv/bin/python -m virtdeck.netd --boot
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,9 @@
 """Thin, thread-safe wrapper around libvirt used by the VirtDeck web API."""
 from __future__ import annotations
 
+import logging
 import os
+import re
 import threading
 import time
 import uuid as uuidlib
@@ -10,8 +12,36 @@ from xml.sax.saxutils import escape
 
 import libvirt
 
+from . import power, usb
+from .common import VirtError, resolve_scope
+
+log = logging.getLogger("virtdeck")
+
 # Silence libvirt's default stderr error handler; we surface errors via the API.
 libvirt.registerErrorHandler(lambda *_: None, None)
+
+_EVENTS_READY = False
+
+
+def _start_event_loop() -> bool:
+    """libvirt events (reboot/lifecycle) need an event loop registered before connecting."""
+    global _EVENTS_READY
+    if _EVENTS_READY:
+        return True
+    try:
+        libvirt.virEventRegisterDefaultImpl()
+    except Exception:  # noqa: BLE001
+        return False
+
+    def loop():
+        while True:
+            try:
+                libvirt.virEventRunDefaultImpl()
+            except Exception:  # noqa: BLE001
+                time.sleep(1)
+    threading.Thread(target=loop, daemon=True, name="libvirt-events").start()
+    _EVENTS_READY = True
+    return True
 
 STATE_NAMES = {
     libvirt.VIR_DOMAIN_NOSTATE: "unknown",
@@ -25,10 +55,6 @@ STATE_NAMES = {
 }
 
 
-class VirtError(Exception):
-    pass
-
-
 class Virt:
     def __init__(self, uri: str):
         self.uri = uri
@@ -37,6 +63,11 @@ class Virt:
         self._cpu_samples: dict[str, tuple[float, int]] = {}
         self._host_cpu_sample: tuple[int, int] | None = None
         self.jobs: dict[str, dict] = {}
+        self.events = _start_event_loop()
+        self.power = power.PowerOps(self)
+        self.usb = usb.UsbOps(self)
+        self.pool_errors: dict[str, str] = {}
+        self._started: dict[str, float] = {}  # uuid → when we saw the guest start (for auto-eject)
 
     # ------------------------------------------------------------------ conn
     @property
@@ -52,7 +83,67 @@ class Virt:
                 self._conn = libvirt.open(self.uri)
             except libvirt.libvirtError as e:
                 raise VirtError(f"Cannot connect to {self.uri}: {e}") from e
+            self._subscribe(self._conn)
             return self._conn
+
+    def _subscribe(self, c: libvirt.virConnect) -> None:
+        ok = False
+        if self.events:
+            try:
+                c.setKeepAlive(10, 3)
+            except libvirt.libvirtError:
+                pass
+            try:
+                c.domainEventRegisterAny(None, libvirt.VIR_DOMAIN_EVENT_ID_REBOOT,
+                                         lambda _c, d, _o: self._on_reboot_event(d), None)
+                c.domainEventRegisterAny(None, libvirt.VIR_DOMAIN_EVENT_ID_LIFECYCLE,
+                                         lambda _c, d, ev, det, _o: self._on_lifecycle_event(d, ev, det), None)
+                ok = True
+            except libvirt.libvirtError:
+                ok = False
+        self.power.events_ok = ok
+
+    # ------------------------------------------------- guest events / auto-eject
+    AUTO_EJECT_GRACE = 15  # seconds a guest must have been up before a "reboot" counts
+
+    def _on_reboot_event(self, d: libvirt.virDomain) -> None:
+        uuid = d.UUIDString()
+        self.power.on_reboot(uuid)
+        self._auto_eject_async(uuid, "reboot")
+
+    def _on_lifecycle_event(self, d: libvirt.virDomain, event: int, detail: int) -> None:
+        uuid = d.UUIDString()
+        self.power.on_lifecycle(uuid, event, detail)
+        if event == libvirt.VIR_DOMAIN_EVENT_STARTED:
+            self._started[uuid] = time.time()
+        elif event == libvirt.VIR_DOMAIN_EVENT_STOPPED:
+            self._started.pop(uuid, None)
+            self._auto_eject_async(uuid, "stopped")
+
+    def _auto_eject_async(self, uuid: str, why: str) -> None:
+        # Event callbacks run on libvirt's event-loop thread: never block it with more libvirt calls.
+        threading.Thread(target=self._auto_eject, args=(uuid, why), daemon=True, name="auto-eject").start()
+
+    def _auto_eject(self, uuid: str, why: str) -> None:
+        """One-shot: when a machine flagged "eject install media" reboots or stops, eject every
+        CD, then clear the flag. Forced, because the guest is going down anyway."""
+        try:
+            d = self.conn.lookupByUUIDString(uuid)
+            if not power.read_settings(d).get("auto_eject"):
+                return
+            up_since = self._started.get(uuid)
+            if why == "reboot" and up_since and time.time() - up_since < self.AUTO_EJECT_GRACE:
+                return  # a reset during early boot isn't the installer finishing
+            res = self._eject_all(d, "auto" if d.isActive() else "config", force=True)
+            if res["failed"]:
+                log.warning("auto-eject for %s: %s", d.name(), res["results"])
+                return  # keep the flag so the next reboot/shutdown tries again
+            power.write_settings(d, {**power.read_settings(d), "auto_eject": False})
+            log.info("auto-ejected install media of %s (%s)", d.name(), why)
+        except (libvirt.libvirtError, VirtError):
+            pass  # machine gone, or transient: nothing sensible to do
+        except Exception:  # noqa: BLE001 — a background hook must never raise
+            log.exception("auto-eject failed")
 
     def dom(self, ident: str) -> libvirt.virDomain:
         try:
@@ -205,8 +296,23 @@ class Virt:
             "firmware": firmware,
             "description": desc,
             "snapshot_count": self._safe(lambda: d.snapshotNum(), 0),
+            "power": self.power.get(d.UUIDString()),
         }
         if detail:
+            if active and out["persistent"]:
+                # A live-only eject/insert leaves the saved config different; show that.
+                try:
+                    saved = {t: s for t, s in self._cdrom_sources(self._parse_xml(d, inactive=True))}
+                    for x in out["disks"]:
+                        if x["device"] == "cdrom":
+                            x["config_source"] = saved.get(x["target"])
+                except libvirt.libvirtError:
+                    pass
+            try:
+                out["usb"] = self.usb.domain_usb(d)
+            except (libvirt.libvirtError, VirtError):
+                out["usb"] = []
+            out["settings"] = power.read_settings(d)
             out["arch"] = (os_el.find("type").get("arch") if os_el is not None and os_el.find("type") is not None else None)
             out["machine"] = (os_el.find("type").get("machine") if os_el is not None and os_el.find("type") is not None else None)
         return out
@@ -231,19 +337,26 @@ class Virt:
     def domain(self, ident: str) -> dict:
         return self.domain_summary(self.dom(ident), detail=True)
 
-    def action(self, ident: str, action: str) -> None:
+    def action(self, ident: str, action: str) -> dict | None:
         d = self.dom(ident)
         try:
             if action == "start":
                 d.create()
-            elif action == "shutdown":
-                d.shutdown()
+            elif action in ("shutdown", "reboot"):
+                try:
+                    return self.power.request(d, action)
+                except ValueError as e:
+                    raise VirtError(f"Can't {action}: {e}") from e
             elif action == "destroy":
                 d.destroy()
-            elif action == "reboot":
-                d.reboot()
+                self.power.dismiss(d.UUIDString())
             elif action == "reset":
                 d.reset()
+                self.power.dismiss(d.UUIDString())
+            elif action == "power-force":
+                self.power.force(d)
+            elif action == "power-dismiss":
+                self.power.dismiss(d.UUIDString())
             elif action == "suspend":
                 d.suspend()
             elif action == "resume":
@@ -256,6 +369,28 @@ class Virt:
                 raise VirtError(f"Unknown action: {action}")
         except libvirt.libvirtError as e:
             raise VirtError(str(e)) from e
+
+    def get_settings(self, ident: str) -> dict:
+        return power.read_settings(self.dom(ident))
+
+    def set_settings(self, ident: str, new: dict) -> dict:
+        d = self.dom(ident)
+        cur = power.read_settings(d)
+        if "power_timeout" in new:
+            cur["power_timeout"] = max(15, min(int(new["power_timeout"]), 3600))
+        if new.get("power_fallback") in ("ask", "force"):
+            cur["power_fallback"] = new["power_fallback"]
+        if "cad" in new:
+            cur["cad"] = bool(new["cad"])
+        if "auto_eject" in new:
+            cur["auto_eject"] = bool(new["auto_eject"])
+        if new.get("os") in ("linux", "windows", "other"):
+            cur["os"] = new["os"]
+        try:
+            power.write_settings(d, cur)
+        except libvirt.libvirtError as e:
+            raise VirtError(str(e)) from e
+        return cur
 
     def delete(self, ident: str, remove_storage: bool) -> None:
         d = self.dom(ident)
@@ -324,25 +459,133 @@ class Virt:
         except libvirt.libvirtError as e:
             raise VirtError(str(e)) from e
 
-    def change_media(self, ident: str, target: str, path: str | None) -> None:
-        d = self.dom(ident)
-        root = self._parse_xml(d)
+    # ------------------------------------------------------------------ media
+    @staticmethod
+    def _cdrom_sources(root: ET.Element) -> list[tuple[str, str | None]]:
+        """[(target, inserted path or None)] for every CD-ROM drive in a domain XML."""
+        out = []
+        for disk in root.findall("./devices/disk[@device='cdrom']"):
+            t, src = disk.find("target"), disk.find("source")
+            if t is None or not t.get("dev"):
+                continue
+            path = (src.get("file") or src.get("dev") or src.get("volume")) if src is not None else None
+            out.append((t.get("dev"), path or None))
+        return out
+
+    @staticmethod
+    def _tray_locked(msg: str) -> bool:
+        return bool(re.search(r"\block(ed)?\b", msg, re.I))
+
+    def change_media(self, ident: str, target: str, path: str | None,
+                     scope: str = "auto", force: bool = False) -> dict:
+        """Insert (``path``) or eject (``path`` empty) a disc.
+
+        scope: auto/both (now *and* after restart, whichever exist), live (now only — the
+        saved config keeps its disc, so it returns after a restart) or config (next start only).
+        force: eject even if the guest has locked the tray (like the drive's physical lock).
+        """
+        return self._set_media(self.dom(ident), target, path, scope, force)
+
+    def _set_media(self, d: libvirt.virDomain, target: str, path: str | None,
+                   scope: str = "auto", force: bool = False) -> dict:
+        if path:
+            path = self.check_iso_path(path)
+        live, config = resolve_scope(scope, bool(d.isActive()), bool(d.isPersistent()))
+        root = self._parse_xml(d, inactive=not live)
         for disk in root.findall("./devices/disk[@device='cdrom']"):
             t = disk.find("target")
             if t is None or t.get("dev") != target:
                 continue
-            src = disk.find("source")
-            if src is not None:
-                disk.remove(src)
+            for stale in disk.findall("source") + disk.findall("backingStore"):
+                disk.remove(stale)
             if path:
                 ET.SubElement(disk, "source", {"file": path})
-            flags = libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if d.isActive() else 0)
+            flags = (libvirt.VIR_DOMAIN_AFFECT_LIVE if live else 0) | (libvirt.VIR_DOMAIN_AFFECT_CONFIG if config else 0)
+            if force and live:
+                flags |= getattr(libvirt, "VIR_DOMAIN_DEVICE_MODIFY_FORCE", 4)
             try:
                 d.updateDeviceFlags(ET.tostring(disk, encoding="unicode"), flags)
             except libvirt.libvirtError as e:
-                raise VirtError(str(e)) from e
-            return
+                msg = str(e)
+                locked = live and not force and not path and self._tray_locked(msg)
+                raise VirtError(msg, code="tray_locked" if locked else None) from e
+            return {"target": target, "source": path or None, "live": live, "config": config}
         raise VirtError(f"No CD-ROM drive {target}")
+
+    def eject_all(self, ident: str, scope: str = "auto", force: bool = False) -> dict:
+        return self._eject_all(self.dom(ident), scope, force)
+
+    def _eject_all(self, d: libvirt.virDomain, scope: str, force: bool) -> dict:
+        live, config = resolve_scope(scope, bool(d.isActive()), bool(d.isPersistent()))
+        targets: list[str] = []
+        for wanted, inactive in ((live, False), (config, True)):
+            if wanted:
+                for t, src in self._cdrom_sources(self._parse_xml(d, inactive=inactive)):
+                    if src and t not in targets:
+                        targets.append(t)
+        results = []
+        for t in targets:
+            try:
+                self._set_media(d, t, None, scope, force)
+                results.append({"target": t, "ok": True})
+            except VirtError as e:
+                results.append({"target": t, "ok": False, "error": str(e), "code": e.code})
+        failed = sum(1 for r in results if not r["ok"])
+        return {"results": results, "ejected": len(results) - failed, "failed": failed}
+
+    def _cdrom_index(self) -> list[dict]:
+        """Every CD drive of every machine: what is in it now and what the saved config says."""
+        out = []
+        for d in self.conn.listAllDomains():
+            try:
+                active, persistent = bool(d.isActive()), bool(d.isPersistent())
+                drives: dict[str, dict] = {}
+                if active:
+                    for t, src in self._cdrom_sources(self._parse_xml(d)):
+                        drives.setdefault(t, {})["live"] = src
+                if persistent:
+                    for t, src in self._cdrom_sources(self._parse_xml(d, inactive=True)):
+                        drives.setdefault(t, {})["config"] = src
+                for t, x in drives.items():
+                    out.append({"uuid": d.UUIDString(), "name": d.name(), "active": active,
+                                "target": t, "live": x.get("live"), "config": x.get("config")})
+            except libvirt.libvirtError:
+                continue
+        return out
+
+    @staticmethod
+    def _same_path(a: str | None, b: str | None) -> bool:
+        return bool(a and b and os.path.normpath(a) == os.path.normpath(b))
+
+    def iso_users(self, path: str) -> list[dict]:
+        return [e for e in self._cdrom_index()
+                if self._same_path(e["live"], path) or self._same_path(e["config"], path)]
+
+    def eject_iso_everywhere(self, path: str, scope: str = "auto", force: bool = False) -> dict:
+        """Take one ISO out of every drive that holds it (e.g. before deleting or replacing it).
+
+        Only the place that actually holds this ISO is touched: a drive whose live disc is this
+        ISO but whose saved config is another one keeps that other one.
+        """
+        if scope not in ("auto", "both", "live", "config"):
+            raise VirtError(f"Unknown scope '{scope}'")
+        want_live = scope in ("auto", "both", "live")
+        want_cfg = scope in ("auto", "both", "config")
+        results = []
+        for u in self.iso_users(path):
+            lv = want_live and self._same_path(u["live"], path)
+            cf = want_cfg and self._same_path(u["config"], path)
+            sub = "both" if lv and cf else "live" if lv else "config" if cf else None
+            if sub is None:
+                continue
+            try:
+                self._set_media(self.dom(u["uuid"]), u["target"], None, sub, force)
+                results.append({"uuid": u["uuid"], "name": u["name"], "target": u["target"], "ok": True})
+            except VirtError as e:
+                results.append({"uuid": u["uuid"], "name": u["name"], "target": u["target"],
+                                "ok": False, "error": str(e), "code": e.code})
+        failed = sum(1 for r in results if not r["ok"])
+        return {"results": results, "ejected": len(results) - failed, "failed": failed}
 
     def clone(self, ident: str, new_name: str) -> str:
         """Full clone: copies every managed disk volume and defines a new domain."""
@@ -362,6 +605,9 @@ class Virt:
         nv = root.find("./os/nvram")
         if nv is not None:
             root.find("./os").remove(nv)
+        devices = root.find("devices")
+        for h in root.findall("./devices/hostdev[@type='usb']"):
+            devices.remove(h)  # one physical device can't serve two machines
         for i, disk in enumerate(root.findall("./devices/disk[@device='disk']")):
             s = disk.find("source")
             if s is None or not s.get("file"):
@@ -442,8 +688,12 @@ class Virt:
             if active:
                 try:
                     p.refresh(0)
-                except libvirt.libvirtError:
-                    pass
+                    self.pool_errors.pop(p.name(), None)
+                except libvirt.libvirtError as e:
+                    msg = str(e)
+                    if "asynchronous jobs" not in msg:  # busy uploading: not an error
+                        self.pool_errors[p.name()] = msg
+                active = bool(p.isActive())  # a failed refresh can deactivate the pool
             _st, cap, alloc, avail = p.info()
             root = ET.fromstring(p.XMLDesc(0))
             out.append({
@@ -457,6 +707,7 @@ class Virt:
                 "allocation": alloc,
                 "available": avail,
                 "volumes": self._safe(p.numOfVolumes, 0) if active else 0,
+                "error": self.pool_errors.get(p.name()),
             })
         out.sort(key=lambda x: x["name"])
         return out
@@ -540,16 +791,138 @@ class Virt:
                     users.setdefault(f, []).append(d.name())
         return users
 
-    def isos(self) -> list[dict]:
-        out = []
+    # ------------------------------------------------------------ ISO library
+    ISO_POOL_TYPES = ("dir", "fs", "netfs")
+
+    def iso_library(self) -> dict:
+        """All ISO images in every directory-backed pool.
+
+        Uses libvirt's volume list *and* a direct directory scan, so images copied in
+        by hand (or hidden by a failed pool refresh) still show up.
+        """
+        folders, isos, seen = [], [], set()
         for p in self.pools():
-            if not p["active"]:
+            if p["type"] not in self.ISO_POOL_TYPES or not p["path"]:
                 continue
-            for v in self.volumes(p["name"]):
-                if v["name"].lower().endswith((".iso", ".img")) and v["format"] in (None, "raw", "iso"):
-                    if v["name"].lower().endswith(".iso"):
-                        out.append({"pool": p["name"], "name": v["name"], "path": v["path"], "size": v["capacity"]})
-        return out
+            found = []
+            if p["active"]:
+                try:
+                    for v in self.volumes(p["name"]):
+                        if v["format"] == "iso" or (v["name"].lower().endswith(".iso") and v["format"] in (None, "raw", "iso")):
+                            found.append({"name": v["name"], "path": v["path"], "size": v["capacity"], "managed": True})
+                except VirtError:
+                    pass
+            scan_error = None
+            try:
+                with os.scandir(p["path"]) as it:
+                    for e in it:
+                        if e.name.lower().endswith(".iso") and e.path not in {f["path"] for f in found}:
+                            try:
+                                if e.is_file():
+                                    found.append({"name": e.name, "path": e.path, "size": e.stat().st_size, "managed": False})
+                            except OSError:
+                                continue
+            except PermissionError:
+                scan_error = "VirtDeck can't list this folder (permissions) — only libvirt's view is shown"
+            except FileNotFoundError:
+                scan_error = "Folder does not exist"
+            except OSError as e:
+                scan_error = str(e)
+            found.sort(key=lambda f: f["name"].lower())
+            for f in found:
+                if f["path"] in seen:
+                    continue
+                seen.add(f["path"])
+                isos.append({**f, "pool": p["name"], "folder": p["path"]})
+            folders.append({"pool": p["name"], "path": p["path"], "active": p["active"],
+                            "autostart": p["autostart"], "count": len(found),
+                            "error": p.get("error") or (None if p["active"] else "Pool is inactive"),
+                            "scan_error": scan_error})
+        # Which machines currently have each image in a drive (live or saved).
+        try:
+            drives = self._cdrom_index()
+        except libvirt.libvirtError:
+            drives = []
+        for iso in isos:
+            users = {}
+            for e in drives:
+                if self._same_path(e["live"], iso["path"]) or self._same_path(e["config"], iso["path"]):
+                    users[(e["uuid"], e["target"])] = {"uuid": e["uuid"], "name": e["name"],
+                                                       "target": e["target"], "active": e["active"]}
+            iso["in_drives"] = list(users.values())
+        return {"folders": folders, "isos": isos}
+
+    def isos(self) -> list[dict]:
+        return self.iso_library()["isos"]
+
+    def iso_folder_add(self, path: str, create: bool = False) -> str:
+        path = os.path.normpath((path or "").strip())
+        if not path.startswith("/") or path == "/":
+            raise VirtError("Enter an absolute folder path, e.g. /srv/isos")
+        for p in self.conn.listAllStoragePools():
+            tp = ET.fromstring(p.XMLDesc(0)).findtext("./target/path")
+            if tp and os.path.normpath(tp) == path:
+                if not p.isActive():
+                    try:
+                        p.create(0)
+                    except libvirt.libvirtError as e:
+                        raise VirtError(f"Folder is already pool '{p.name()}' but it won't start: {e}") from e
+                return p.name()
+        import re
+        base = re.sub(r"[^A-Za-z0-9._-]", "-", os.path.basename(path)).strip("-.") or "folder"
+        names = {p.name() for p in self.conn.listAllStoragePools()}
+        name, i = f"iso-{base}"[:50], 2
+        while name in names:
+            name, i = f"iso-{base}-{i}"[:50], i + 1
+        xml = (f"<pool type='dir'><name>{escape(name)}</name>"
+               f"<target><path>{escape(path)}</path></target></pool>")
+        try:
+            p = self.conn.storagePoolDefineXML(xml, 0)
+        except libvirt.libvirtError as e:
+            raise VirtError(str(e)) from e
+        try:
+            if create:
+                p.build(0)
+            p.create(0)
+            p.setAutostart(1)
+        except libvirt.libvirtError as e:
+            try:
+                p.undefine()
+            except libvirt.libvirtError:
+                pass
+            msg = str(e)
+            if "No such file" in msg or "cannot open" in msg.lower():
+                raise VirtError(f"{path} doesn't exist on the host (tick 'Create folder' to make it)") from e
+            raise VirtError(msg) from e
+        return name
+
+    def iso_folder_remove(self, pool: str) -> None:
+        """Forget a folder (undefine the pool). Files are never touched."""
+        p = self.pool(pool)
+        try:
+            if p.isActive():
+                p.destroy()
+            p.undefine()
+        except libvirt.libvirtError as e:
+            raise VirtError(str(e)) from e
+
+    def check_iso_path(self, path: str) -> str:
+        path = os.path.normpath((path or "").strip())
+        if not path.startswith("/"):
+            raise VirtError("ISO path must be absolute, e.g. /srv/isos/debian.iso")
+        try:
+            self.conn.storageVolLookupByPath(path)
+            return path
+        except libvirt.libvirtError:
+            pass
+        try:
+            if os.path.isfile(path):
+                return path
+            if os.path.isdir(os.path.dirname(path)) and os.access(os.path.dirname(path), os.R_OK | os.X_OK):
+                raise VirtError(f"ISO not found: {path}")
+        except PermissionError:
+            pass
+        return path  # can't verify from here (folder not readable by VirtDeck); libvirt checks at start
 
     def volume_create(self, pool: str, name: str, size_gib: float, fmt: str = "qcow2") -> str:
         p = self.pool(pool)
@@ -759,13 +1132,17 @@ class Virt:
         os_type = spec.get("os", "linux")
         windows = os_type == "windows"
         firmware = spec.get("firmware", "bios")
-        iso = spec.get("iso") or None
+        iso = self.check_iso_path(spec["iso"]) if spec.get("iso") else None
         network = spec.get("network") or None
         disk_path = spec.get("disk_path") or None
 
         if not disk_path and float(spec.get("disk_size", 0) or 0) > 0:
             pool = spec.get("pool") or "default"
-            disk_path = self.volume_create(pool, f"{name}.qcow2", float(spec["disk_size"]), "qcow2")
+            existing = {v.name() for v in self.pool(pool).listAllVolumes()} if self.pool(pool).isActive() else set()
+            vol_name, n = f"{name}.qcow2", 2
+            while vol_name in existing:  # e.g. a leftover disk from a deleted VM
+                vol_name, n = f"{name}-{n}.qcow2", n + 1
+            disk_path = self.volume_create(pool, vol_name, float(spec["disk_size"]), "qcow2")
 
         caps = ET.fromstring(self.conn.getCapabilities())
         arch = caps.findtext("./host/cpu/arch") or "x86_64"
@@ -829,6 +1206,13 @@ class Virt:
             d = self.conn.defineXML(xml)
         except libvirt.libvirtError as e:
             raise VirtError(str(e)) from e
+        try:
+            power.write_settings(d, {**power.DEFAULTS, "os": os_type,
+                                     "power_fallback": spec.get("power_fallback") if spec.get("power_fallback") in ("ask", "force") else "ask",
+                                     "power_timeout": int(spec.get("power_timeout") or 90),
+                                     "auto_eject": bool(spec.get("auto_eject")) and bool(iso)})
+        except (libvirt.libvirtError, ValueError):
+            pass
         if spec.get("autostart"):
             self._safe(lambda: d.setAutostart(1), None)
         if spec.get("start", True):
@@ -837,6 +1221,27 @@ class Virt:
             except libvirt.libvirtError as e:
                 raise VirtError(f"Machine defined but failed to start: {e}") from e
         return d.UUIDString()
+
+    # ------------------------------------------------------------------- USB
+    def usb_devices(self) -> dict:
+        try:
+            return self.usb.host_devices()
+        except libvirt.libvirtError as e:
+            raise VirtError(str(e)) from e
+
+    def usb_attach(self, ident: str, b: dict) -> dict:
+        try:
+            return self.usb.attach(ident, b.get("vendor"), b.get("product"), b.get("bus"), b.get("device"),
+                                   b.get("scope") or "auto", bool(b.get("move")))
+        except libvirt.libvirtError as e:
+            raise VirtError(str(e)) from e
+
+    def usb_detach(self, ident: str, b: dict) -> dict:
+        try:
+            return self.usb.detach(ident, b.get("vendor"), b.get("product"), b.get("bus"), b.get("device"),
+                                   b.get("scope") or "auto")
+        except libvirt.libvirtError as e:
+            raise VirtError(str(e)) from e
 
     # ------------------------------------------------------------ console
     def vnc_target(self, ident: str) -> tuple[str, int]:

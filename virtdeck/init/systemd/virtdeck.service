@@ -1,0 +1,24 @@
+[Unit]
+Description=VirtDeck web UI for KVM/libvirt
+Documentation=file:///opt/virtdeck/README.md
+# Works with both the monolithic libvirtd and the modular virt*d daemons.
+After=network-online.target virtdeck-net.service libvirtd.service virtqemud.service virtnetworkd.service virtstoraged.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=VIRTDECK_CONFIG=/etc/virtdeck/virtdeck.conf
+WorkingDirectory=/opt/virtdeck
+# Starts as root only to launch the host-network helper, then drops to RUN_AS (virtdeck).
+ExecStart=/opt/virtdeck/venv/bin/python -m virtdeck.run
+Restart=on-failure
+RestartSec=3
+# The helper and gunicorn exit together; SIGTERM the main process first, then the rest.
+KillMode=mixed
+TimeoutStopSec=20
+RuntimeDirectory=virtdeck
+RuntimeDirectoryPreserve=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

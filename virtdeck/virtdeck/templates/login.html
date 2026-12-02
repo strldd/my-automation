@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Sign in · VirtDeck</title>
+  <title>Sign in · VirtDeck v{{ version }}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ version }}">
   <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
   <script>try{document.documentElement.dataset.theme=localStorage.getItem('vd-theme')||'dark'}catch(e){}</script>
@@ -13,7 +13,7 @@
     <form class="card login-card" method="post" action="/login">
       <div class="brand">
         <div class="brand-mark"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
-        <div><div class="brand-name">VirtDeck</div><div class="brand-sub">KVM / libvirt manager</div></div>
+        <div><div class="brand-name">VirtDeck <span class="brand-ver">v{{ version }}</span></div><div class="brand-sub">KVM / libvirt manager</div></div>
       </div>
       {% if not configured %}
       <div class="err">No password set. On the server run <code>virtdeck-passwd</code>, then restart the service.</div>
@@ -22,7 +22,6 @@
       <div class="field"><label for="u">Username</label><input class="input" id="u" name="username" autocomplete="username" required autofocus></div>
       <div class="field"><label for="p">Password</label><input class="input" id="p" name="password" type="password" autocomplete="current-password" required></div>
       <button class="btn primary" type="submit">Sign in</button>
-      <p class="faint" style="font-size:12px;text-align:center;margin:16px 0 0">v{{ version }}</p>
     </form>
   </div>
 </body>

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import functools
 import hmac
-import os
 import secrets
 import socket
 import threading
@@ -15,32 +14,10 @@ from werkzeug.security import check_password_hash
 
 from . import hostnet, netd
 from .hostnet import NetError
+from . import __version__
+from .config import load_config
 from .virt import Virt, VirtError
 
-__version__ = "1.1.0"
-
-
-def load_config() -> dict:
-    cfg = {
-        "LIBVIRT_URI": "qemu:///system",
-        "USERNAME": "admin",
-        "PASSWORD_HASH": "",
-        "SECRET_KEY": "",
-        "SECURE_COOKIES": "0",
-    }
-    path = os.environ.get("VIRTDECK_CONFIG", "/etc/virtdeck/virtdeck.conf")
-    if os.path.exists(path):
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                cfg[k.strip()] = v.strip().strip('"').strip("'")
-    for k in list(cfg):
-        if f"VIRTDECK_{k}" in os.environ:
-            cfg[k] = os.environ[f"VIRTDECK_{k}"]
-    return cfg
 
 
 def create_app() -> Flask:
@@ -71,7 +48,7 @@ def create_app() -> Flask:
             try:
                 res = fn(*a, **kw)
             except VirtError as e:
-                return jsonify(error=str(e)), 400
+                return jsonify(error=str(e), code=e.code), 400
             except (ValueError, KeyError, TypeError) as e:
                 return jsonify(error=f"Bad request: {e}"), 400
             if res is None:
@@ -156,7 +133,7 @@ def create_app() -> Flask:
     @app.post("/api/domains/<ident>/action/<action>")
     @api
     def domain_action(ident, action):
-        virt.action(ident, action)
+        return virt.action(ident, action)
 
     @app.post("/api/domains/<ident>/resources")
     @api
@@ -167,13 +144,57 @@ def create_app() -> Flask:
     @app.post("/api/domains/<ident>/media")
     @api
     def domain_media(ident):
+        """Insert or eject a disc. Body: target, path (empty = eject),
+        scope (auto|live|config), force (eject even if the guest locked the tray)."""
         b = body()
-        virt.change_media(ident, b["target"], b.get("path") or None)
+        return virt.change_media(ident, b["target"], b.get("path") or None,
+                                 b.get("scope") or "auto", bool(b.get("force")))
+
+    @app.post("/api/domains/<ident>/media/eject-all")
+    @api
+    def domain_eject_all(ident):
+        b = body()
+        return virt.eject_all(ident, b.get("scope") or "auto", bool(b.get("force")))
+
+    @app.post("/api/isolib/eject")
+    @api
+    def isolib_eject():
+        """Eject one ISO from every machine that has it inserted."""
+        b = body()
+        return virt.eject_iso_everywhere(b["path"], b.get("scope") or "auto", bool(b.get("force")))
+
+    # ----------------------------------------------------------------- USB
+    @app.get("/api/usb")
+    @api
+    def usb_list():
+        return virt.usb_devices()
+
+    @app.post("/api/domains/<ident>/usb")
+    @api
+    def domain_usb_attach(ident):
+        """Share a host USB device with a machine. Body: vendor, product, [bus, device],
+        scope (auto|live|config), move (take it from the running machine that has it)."""
+        return virt.usb_attach(ident, body())
+
+    @app.post("/api/domains/<ident>/usb/detach")
+    @api
+    def domain_usb_detach(ident):
+        return virt.usb_detach(ident, body())
 
     @app.post("/api/domains/<ident>/clone")
     @api
     def domain_clone(ident):
         return {"uuid": virt.clone(ident, body()["name"])}
+
+    @app.get("/api/domains/<ident>/settings")
+    @api
+    def domain_settings(ident):
+        return virt.get_settings(ident)
+
+    @app.put("/api/domains/<ident>/settings")
+    @api
+    def domain_settings_put(ident):
+        return virt.set_settings(ident, body())
 
     @app.get("/api/domains/<ident>/xml")
     @api
@@ -285,6 +306,22 @@ def create_app() -> Flask:
     @api
     def isos():
         return virt.isos()
+
+    @app.get("/api/isolib")
+    @api
+    def isolib():
+        return virt.iso_library()
+
+    @app.post("/api/isolib/folders")
+    @api
+    def isolib_add():
+        b = body()
+        return {"pool": virt.iso_folder_add(b.get("path", ""), bool(b.get("create")))}
+
+    @app.delete("/api/isolib/folders/<pool>")
+    @api
+    def isolib_remove(pool):
+        virt.iso_folder_remove(pool)
 
     # ------------------------------------------------------------ networks
     @app.get("/api/networks")
@@ -434,6 +471,8 @@ def create_app() -> Flask:
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "same-origin")
+        if request.path.startswith("/api/"):
+            resp.headers["Cache-Control"] = "no-store"
         return resp
 
     return app
