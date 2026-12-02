@@ -7,6 +7,24 @@ set -u
 PURGE=0; [ "${1:-}" = --purge ] && PURGE=1
 have() { command -v "$1" >/dev/null 2>&1; }
 
+if [ -f /etc/systemd/system/virtdeck.service ] || [ -f /etc/systemd/system/virtdeck-net.service ]; then
+	systemctl disable --now virtdeck.service virtdeck-net.service 2>/dev/null
+	for u in $(systemctl list-units --plain --no-legend 'virtdeck-dhcp-*' 2>/dev/null | awk '{print $1}'); do
+		systemctl stop "$u" 2>/dev/null   # DHCP clients VirtDeck started for its bridges
+	done
+	rm -f /etc/systemd/system/virtdeck.service /etc/systemd/system/virtdeck-net.service
+	systemctl daemon-reload 2>/dev/null
+fi
+rm -f /etc/polkit-1/rules.d/50-virtdeck.rules
+# hand interfaces back to NetworkManager / systemd-networkd
+if [ -f /etc/NetworkManager/conf.d/90-virtdeck.conf ]; then
+	rm -f /etc/NetworkManager/conf.d/90-virtdeck.conf
+	have nmcli && nmcli general reload conf 2>/dev/null
+fi
+if [ -f /etc/systemd/network/00-virtdeck-unmanaged.network ]; then
+	rm -f /etc/systemd/network/00-virtdeck-unmanaged.network
+	have networkctl && networkctl reload 2>/dev/null
+fi
 if [ -x /etc/init.d/virtdeck ]; then
 	rc-service virtdeck stop 2>/dev/null; rc-update del virtdeck default 2>/dev/null; rm -f /etc/init.d/virtdeck
 fi
@@ -37,7 +55,7 @@ fi
 
 rm -rf /opt/virtdeck /usr/local/bin/virtdeck-passwd /etc/modules-load.d/virtdeck.conf
 if [ $PURGE -eq 1 ]; then
-	rm -rf /etc/virtdeck /var/log/virtdeck /var/log/virtdeck.log
+	rm -rf /etc/virtdeck /var/log/virtdeck /var/log/virtdeck.log /var/lib/virtdeck
 	if have deluser; then deluser virtdeck 2>/dev/null; else userdel virtdeck 2>/dev/null; fi
 	[ -f /etc/libvirt/libvirtd.conf.virtdeck.bak ] && echo "Original libvirtd.conf saved at /etc/libvirt/libvirtd.conf.virtdeck.bak (not restored automatically)."
 fi

@@ -1,0 +1,7 @@
+// Installed by VirtDeck: let the unprivileged 'virtdeck' service account manage
+// libvirt (qemu:///system). Only this one account is granted; no other users.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.libvirt.unix.manage" && subject.user == "virtdeck") {
+        return polkit.Result.YES;
+    }
+});
