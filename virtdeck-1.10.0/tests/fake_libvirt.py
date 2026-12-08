@@ -7,6 +7,9 @@ media and USB logic without a hypervisor. It models the libvirt behaviours that 
 * a locked CD tray refuses a plain eject but gives way to FORCE
 * USB hostdevs resolve to a concrete bus/device in the live XML, refuse devices held by
   another running domain and refuse ambiguous vendor:product matches
+* network interfaces are identified by MAC; like QEMU, a *running* NIC accepts a new link
+  state or a new network/bridge of the same type, but refuses model/type changes; hot-plug
+  needs a free PCIe slot (``hotplug_slots``)
 """
 from __future__ import annotations
 
@@ -77,6 +80,7 @@ class Domain:
         self.persistent = persistent
         self.locked = set(locked_trays)  # target devs whose tray the guest has locked
         self.meta: dict[str, str] = {}
+        self.hotplug_slots = 4  # free PCIe slots in the running guest
 
     # --- identity / state
     def name(self): return self._name
@@ -125,6 +129,8 @@ class Domain:
     # --- device updates
     def updateDeviceFlags(self, xml, flags=0):
         new = ET.fromstring(xml)
+        if new.tag == "interface":
+            return self._nic_update(new, flags)
         if new.tag != "disk":
             raise libvirtError("unsupported device")
         tgt = new.find("target").get("dev")
@@ -145,6 +151,8 @@ class Domain:
 
     def attachDeviceFlags(self, xml, flags=0):
         new = ET.fromstring(xml)
+        if new.tag == "interface":
+            return self._nic_attach(new, flags)
         if new.tag != "hostdev":
             raise libvirtError("unsupported device")
         for which, root in self._roots(flags):
@@ -180,6 +188,8 @@ class Domain:
 
     def detachDeviceFlags(self, xml, flags=0):
         want = ET.fromstring(xml)
+        if want.tag == "interface":
+            return self._nic_detach(want, flags)
         ws = want.find("source")
         for which, root in self._roots(flags):
             devs = root.find("devices")
@@ -196,14 +206,80 @@ class Domain:
                 raise libvirtError("device not found: no matching hostdev")
 
 
+def _mac(el):
+    m = el.find("mac")
+    return m.get("address").lower() if m is not None else None
+
+
+def _nic_view(el):
+    src = el.find("source")
+    model = el.find("model")
+    link = el.find("link")
+    return {"type": el.get("type"), "model": model.get("type") if model is not None else None,
+            "link": link.get("state") if link is not None else "up",
+            "source": dict(src.attrib) if src is not None else {}}
+
+
+def _nic_update(self, new, flags):
+    mac = _mac(new)
+    for which, root in self._roots(flags):
+        devs = root.find("devices")
+        for i, d in enumerate(list(devs)):
+            if d.tag == "interface" and _mac(d) == mac:
+                if which == "live":
+                    a, b = _nic_view(d), _nic_view(new)
+                    if a["type"] != b["type"]:
+                        raise libvirtError("Operation not supported: unable to change config on 'network' "
+                                           "network type")
+                    if a["model"] != b["model"]:
+                        raise libvirtError("Operation not supported: cannot modify network device model")
+                    if b["type"] == "network" and b["source"].get("network") not in self.conn.networks:
+                        raise libvirtError(f"Network not found: no network with matching name "
+                                           f"'{b['source'].get('network')}'")
+                devs[i] = new
+                break
+        else:
+            raise libvirtError(f"device not found: no device matching MAC address {mac} found")
+
+
+def _nic_attach(self, new, flags):
+    mac = _mac(new)
+    for which, root in self._roots(flags):
+        devs = root.find("devices")
+        if any(_mac(d) == mac for d in devs.findall("interface")):
+            raise libvirtError(f"operation failed: target {mac} already exists")
+        if which == "live":
+            if self.hotplug_slots <= 0:
+                raise libvirtError("internal error: No more available PCI slots")
+            self.hotplug_slots -= 1
+        devs.append(ET.fromstring(ET.tostring(new)))
+
+
+def _nic_detach(self, want, flags):
+    mac = _mac(want)
+    for _which, root in self._roots(flags):
+        devs = root.find("devices")
+        for d in devs.findall("interface"):
+            if _mac(d) == mac:
+                devs.remove(d)
+                break
+        else:
+            raise libvirtError(f"device not found: no device matching MAC address {mac} found")
+
+
+Domain._nic_update, Domain._nic_attach, Domain._nic_detach = _nic_update, _nic_attach, _nic_detach
+
+
 class Conn:
     def __init__(self):
         self.domains: list[Domain] = []
         self.usb_devices: list[Usb] = []
         self.callbacks: dict[int, list] = {}
         self.nodedevs: list[NodeDev] = []
+        self.networks: set[str] = {"default"}
 
     def isAlive(self): return 1
+    def listAllNetworks(self, _f=0): return []
     def setKeepAlive(self, *a): pass
     def domainEventRegisterAny(self, _d, ev, cb, _o): self.callbacks.setdefault(ev, []).append(cb)
     def listAllDomains(self, _f=0): return list(self.domains)

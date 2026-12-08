@@ -8,11 +8,11 @@ import socket
 import threading
 import time
 
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, Response, jsonify, redirect, render_template, request, session, url_for
 from flask_sock import Sock
 from werkzeug.security import check_password_hash
 
-from . import hostnet, netd
+from . import hostnet, k8s, netd
 from .hostnet import NetError
 from . import __version__
 from .config import load_config
@@ -34,6 +34,7 @@ def create_app() -> Flask:
     if not cfg["PASSWORD_HASH"]:
         app.logger.warning("No PASSWORD_HASH configured — run `virtdeck-passwd` to set one. Login is disabled.")
     virt = Virt(cfg["LIBVIRT_URI"])
+    clusters = k8s.Clusters(virt, cfg)
     sock = Sock(app)
     failed: dict[str, list[float]] = {}
 
@@ -53,6 +54,8 @@ def create_app() -> Flask:
                 return jsonify(error=f"Bad request: {e}"), 400
             if res is None:
                 return jsonify(ok=True)
+            if isinstance(res, Response):
+                return res
             return jsonify(res)
         return wrapper
 
@@ -164,6 +167,101 @@ def create_app() -> Flask:
         return virt.eject_iso_everywhere(b["path"], b.get("scope") or "auto", bool(b.get("force")))
 
     # ----------------------------------------------------------------- USB
+    @app.get("/api/nic-sources")
+    @api
+    def nic_sources():
+        return virt.nic_sources()
+
+    @app.post("/api/domains/<ident>/nics")
+    @api
+    def nic_add(ident):
+        return virt.nic_add(ident, body())
+
+    @app.put("/api/domains/<ident>/nics/<mac>")
+    @api
+    def nic_update(ident, mac):
+        return virt.nic_update(ident, mac, body())
+
+    @app.delete("/api/domains/<ident>/nics/<mac>")
+    @api
+    def nic_remove(ident, mac):
+        return virt.nic_remove(ident, mac, request.args.get("scope", "auto"))
+
+    @app.get("/api/host/nics")
+    @api
+    def host_nics():
+        return virt.host_nics()
+
+    # ---------------------------------------------------------- kubernetes
+    def download(data, filename: str, mime: str = "application/octet-stream"):
+        return Response(data, mimetype=mime, headers={
+            "Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"})
+
+    @app.get("/api/k8s")
+    @api
+    def k8s_info():
+        return clusters.info()
+
+    @app.post("/api/k8s/clusters")
+    @api
+    def k8s_create():
+        return clusters.create(body())
+
+    @app.get("/api/k8s/clusters/<name>")
+    @api
+    def k8s_detail(name):
+        return clusters.detail(name)
+
+    @app.get("/api/k8s/clusters/<name>/log")
+    @api
+    def k8s_log(name):
+        return clusters.log(name, int(request.args.get("offset", 0)))
+
+    @app.post("/api/k8s/clusters/<name>/scale")
+    @api
+    def k8s_scale(name):
+        return clusters.scale(name, body().get("workers"))
+
+    @app.post("/api/k8s/clusters/<name>/retry")
+    @api
+    def k8s_retry(name):
+        return clusters.retry(name)
+
+    @app.delete("/api/k8s/clusters/<name>")
+    @api
+    def k8s_destroy(name):
+        if request.args.get("forget") == "1":
+            clusters.forget(name)
+            return None
+        return clusters.destroy(name)
+
+    @app.get("/api/k8s/clusters/<name>/kubeconfig")
+    @api
+    def k8s_kubeconfig(name):
+        return download(clusters.kubeconfig(name), f"{name}.kubeconfig", "application/yaml")
+
+    @app.get("/api/k8s/clusters/<name>/ssh-key")
+    @api
+    def k8s_ssh_key(name):
+        return download(clusters.ssh_private_key(name), f"{name}-id_ed25519")
+
+    @app.get("/api/k8s/clusters/<name>/project.zip")
+    @api
+    def k8s_project(name):
+        return download(clusters.project_zip(name), f"{name}-opentofu.zip", "application/zip")
+
+    # Nodes report bootstrap progress here. Not a user session: authenticated by the
+    # per-cluster token that VirtDeck put into the node's cloud-init.
+    @app.post("/api/k8s/report/<name>")
+    def k8s_report(name):
+        try:
+            clusters.report(name, request.headers.get("X-VirtDeck-Report", ""), request.get_json(silent=True) or {})
+        except PermissionError:
+            return jsonify(error="forbidden"), 403
+        except VirtError as e:
+            return jsonify(error=str(e)), 404
+        return jsonify(ok=True)
+
     @app.get("/api/usb")
     @api
     def usb_list():
