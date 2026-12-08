@@ -30,9 +30,47 @@ def drop_privileges(user: str) -> None:
     os.environ["USER"] = user
 
 
+DEFAULT_PORT = 9090
+
+
+def normalize_bind(value: str) -> str:
+    """Turn what an admin may write into gunicorn's HOST:PORT.
+
+    "9080" / ":9080" -> 0.0.0.0:9080, "10.0.0.5" -> 10.0.0.5:9090,
+    "::" / "[::]" -> [::]:9090, "unix:/path" passes through.
+    """
+    v = (value or "").strip().strip('"\'')
+    if not v:
+        return f"0.0.0.0:{DEFAULT_PORT}"
+    if v.startswith(("unix:", "fd://")):
+        return v
+    if v.isdigit():
+        host, port = "0.0.0.0", v
+    elif v.startswith("["):  # [v6]:port or [v6]
+        end = v.find("]")
+        if end < 0:
+            raise ValueError(f"BIND={value!r}: missing ']'")
+        host, rest = v[: end + 1], v[end + 1:]
+        port = rest[1:] if rest.startswith(":") else str(DEFAULT_PORT)
+    elif v.count(":") > 1:  # bare IPv6 address, no port
+        host, port = f"[{v}]", str(DEFAULT_PORT)
+    elif ":" in v:
+        host, port = v.rsplit(":", 1)
+        host = host or "0.0.0.0"
+    else:
+        host, port = v, str(DEFAULT_PORT)
+    if not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ValueError(f"BIND={value!r}: port must be 1-65535")
+    return f"{host}:{int(port)}"
+
+
 def main() -> None:
     cfg = load_config()
-    bind = cfg.get("BIND") or "0.0.0.0:9090"
+    try:
+        bind = normalize_bind(cfg.get("BIND", ""))
+    except ValueError as e:
+        sys.stderr.write(f"virtdeck: invalid listen address {e}. Use e.g. BIND=0.0.0.0:9090 or BIND=9090.\n")
+        sys.exit(2)
     threads = cfg.get("THREADS", "32")
     user = cfg.get("RUN_AS", "virtdeck")
 

@@ -11,7 +11,8 @@
 #   --no-packages    skip installing distro packages
 #   --no-libvirt-cfg don't change libvirt access settings
 #   --no-firewall    don't open the UI port in firewalld/ufw
-#   --bind ADDR:PORT listen address (default 0.0.0.0:9090)
+#   --bind ADDR:PORT listen address (default 0.0.0.0:9090; a bare PORT means 0.0.0.0:PORT)
+#   --with-k8s       also install OpenTofu and ssh-keygen (Kubernetes page)
 #   --plan           show what would be installed/enabled, change nothing
 set -eu
 
@@ -19,7 +20,22 @@ PREFIX=/opt/virtdeck
 CONF_DIR=/etc/virtdeck
 CONF=$CONF_DIR/virtdeck.conf
 SRC_DIR=$(cd "$(dirname "$0")" && pwd)
-YES=0; DO_PKGS=1; DO_LVCFG=1; DO_FW=1; PLAN=0; BIND=0.0.0.0:9090; BIND_SET=0
+YES=0; DO_PKGS=1; DO_LVCFG=1; DO_FW=1; PLAN=0; WITH_K8S=0; BIND=0.0.0.0:9090; BIND_SET=0
+
+# "9080" / ":9080" -> 0.0.0.0:9080, "10.0.0.5" -> 10.0.0.5:9090
+normalize_bind() {
+	case $1 in
+		'') echo "--bind needs an address, e.g. 0.0.0.0:9090 or 9090" >&2; return 1 ;;
+		*[!0-9A-Za-z.:_[\]-]*) echo "--bind: invalid address '$1'" >&2; return 1 ;;
+		\[*\]:*) echo "$1" ;;
+		\[*\]) echo "$1:9090" ;;
+		*:*:*) echo "[$1]:9090" ;;
+		:*) echo "0.0.0.0$1" ;;
+		*:*) echo "$1" ;;
+		*[!0-9]*) echo "$1:9090" ;;
+		*) echo "0.0.0.0:$1" ;;
+	esac
+}
 
 while [ $# -gt 0 ]; do
 	case $1 in
@@ -28,8 +44,9 @@ while [ $# -gt 0 ]; do
 		--no-libvirt-cfg) DO_LVCFG=0 ;;
 		--no-firewall) DO_FW=0 ;;
 		--plan) PLAN=1 ;;
-		--bind) shift; BIND=$1; BIND_SET=1 ;;
-		-h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+		--with-k8s) WITH_K8S=1 ;;
+		--bind) shift; BIND=$(normalize_bind "${1:-}") || exit 2; BIND_SET=1 ;;
+		-h|--help) sed -n '2,18p' "$0"; exit 0 ;;
 		*) echo "Unknown option: $1" >&2; exit 2 ;;
 	esac
 	shift
@@ -163,6 +180,56 @@ if [ $DO_PKGS -eq 1 ]; then
 			;;
 	esac
 	case $DISTRO in artix|arch) [ "$PLAN" = 1 ] || have virsh || warn "If pacman failed, run 'pacman -Syu' first and re-run the installer." ;; esac
+fi
+
+# ------------------------------------------------------- kubernetes extras
+TOFU_VERSION=1.13.11
+fetch() { # url file
+	if have curl; then curl -fsSL -o "$2" "$1"
+	elif have wget; then wget -q -O "$2" "$1"
+	else return 1; fi
+}
+install_tofu_release() { # official OpenTofu release, checksum-verified, into /usr/local/bin
+	case $(uname -m) in
+		x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; armv7*|armhf) arch=arm ;;
+		*) warn "No OpenTofu release for $(uname -m); install 'tofu' yourself"; return 0 ;;
+	esac
+	base="https://github.com/opentofu/opentofu/releases/download/v$TOFU_VERSION"
+	zip="tofu_${TOFU_VERSION}_linux_${arch}.zip"
+	tmp=$(mktemp -d)
+	if ! fetch "$base/$zip" "$tmp/$zip" || ! fetch "$base/tofu_${TOFU_VERSION}_SHA256SUMS" "$tmp/SUMS"; then
+		warn "Could not download OpenTofu (needs curl or wget and access to github.com)"; rm -rf "$tmp"; return 0
+	fi
+	want=$(grep " $zip\$" "$tmp/SUMS" | cut -d' ' -f1)
+	got=$(sha256sum "$tmp/$zip" | cut -d' ' -f1)
+	if [ -z "$want" ] || [ "$want" != "$got" ]; then
+		warn "OpenTofu download failed its checksum — not installed"; rm -rf "$tmp"; return 0
+	fi
+	if have unzip; then unzip -q -o "$tmp/$zip" tofu -d "$tmp"
+	else python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extract("tofu", sys.argv[2])' "$tmp/$zip" "$tmp"; fi
+	install -m 755 "$tmp/tofu" /usr/local/bin/tofu
+	rm -rf "$tmp"
+}
+if [ $WITH_K8S = 1 ]; then
+	if [ "$PLAN" = 1 ]; then
+		echo "   k8s:      ssh-keygen; OpenTofu from the distro (Alpine, Arch, Void) or the official v$TOFU_VERSION release → /usr/local/bin/tofu"
+	else
+		step "Kubernetes support: OpenTofu and ssh-keygen"
+		if ! have ssh-keygen; then
+			case $DISTRO in
+				alpine) pkg_install openssh-keygen ;;
+				debian) pkg_install openssh-client ;;
+				*) pkg_install openssh ;;
+			esac
+		fi
+		if have tofu; then
+			echo "   OpenTofu already installed: $(tofu version 2>/dev/null | head -n1)"
+		else
+			case $DISTRO in alpine|arch|artix|void) pkg_try opentofu || true ;; esac
+			have tofu || install_tofu_release
+			have tofu && echo "   $(tofu version 2>/dev/null | head -n1)"
+		fi
+	fi
 fi
 
 # ------------------------------------------------------------- plan output

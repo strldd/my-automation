@@ -13,6 +13,8 @@ def load_config() -> dict:
         "SECURE_COOKIES": "0",
         "BIND": "0.0.0.0:9090",
         "TLS": "self-signed",
+        "TOFU_BIN": "",          # path to the OpenTofu binary; default: `tofu` on PATH
+        "K8S_DIR": "",           # Kubernetes cluster state; default /var/lib/virtdeck/k8s
     }
     path = os.environ.get("VIRTDECK_CONFIG", "/etc/virtdeck/virtdeck.conf")
     if os.path.exists(path):

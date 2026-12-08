@@ -12,7 +12,7 @@ from xml.sax.saxutils import escape
 
 import libvirt
 
-from . import power, usb
+from . import nics, power, usb
 from .common import VirtError, resolve_scope
 
 log = logging.getLogger("virtdeck")
@@ -66,6 +66,7 @@ class Virt:
         self.events = _start_event_loop()
         self.power = power.PowerOps(self)
         self.usb = usb.UsbOps(self)
+        self.nics = nics.NicOps(self)
         self.pool_errors: dict[str, str] = {}
         self._started: dict[str, float] = {}  # uuid → when we saw the guest start (for auto-eject)
 
@@ -312,6 +313,14 @@ class Virt:
                 out["usb"] = self.usb.domain_usb(d)
             except (libvirt.libvirtError, VirtError):
                 out["usb"] = []
+            try:
+                ips = {n["mac"]: n["ips"] for n in nics}
+                rows = self.nics.domain_nics(d)
+                for r in rows:
+                    r["ips"] = ips.get(r["mac"], [])
+                out["nic_rows"] = rows
+            except (libvirt.libvirtError, VirtError):
+                out["nic_rows"] = []
             out["settings"] = power.read_settings(d)
             out["arch"] = (os_el.find("type").get("arch") if os_el is not None and os_el.find("type") is not None else None)
             out["machine"] = (os_el.find("type").get("machine") if os_el is not None and os_el.find("type") is not None else None)
@@ -1170,6 +1179,10 @@ class Virt:
                 devices.append(f"<interface type='network'><source network='{escape(val or kind)}'/><model type='{nic_model}'/></interface>")
         devices += [
             "<controller type='usb' model='qemu-xhci'/>",
+            # spare PCIe slots on q35 so NICs/disks can be hot-plugged later
+            # pcie-root must be index 0; spare hot-plug ports are added after libvirt has
+            # placed the machine's own devices (see below), so they really stay free
+            *(["<controller type='pci' index='0' model='pcie-root'/>"] if dom_type != "test" else []),
             "<input type='tablet' bus='usb'/>",
             "<graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'><listen type='address' address='127.0.0.1'/></graphics>",
             f"<video><model type='{'vga' if windows else 'virtio'}'/></video>",
@@ -1206,6 +1219,8 @@ class Virt:
             d = self.conn.defineXML(xml)
         except libvirt.libvirtError as e:
             raise VirtError(str(e)) from e
+        if dom_type != "test":
+            self.nics._add_spare_ports(d)  # free PCIe slots for hot-plugging NICs/disks later
         try:
             power.write_settings(d, {**power.DEFAULTS, "os": os_type,
                                      "power_fallback": spec.get("power_fallback") if spec.get("power_fallback") in ("ask", "force") else "ask",
@@ -1221,6 +1236,28 @@ class Virt:
             except libvirt.libvirtError as e:
                 raise VirtError(f"Machine defined but failed to start: {e}") from e
         return d.UUIDString()
+
+    # ------------------------------------------------------------- NICs
+    def _nic_call(self, fn, *a):
+        try:
+            return fn(*a)
+        except libvirt.libvirtError as e:
+            raise VirtError(str(e)) from e
+
+    def nic_sources(self) -> dict:
+        return self._nic_call(self.nics.sources)
+
+    def nic_add(self, ident: str, b: dict) -> dict:
+        return self._nic_call(self.nics.add, ident, b, b.get("scope") or "auto")
+
+    def nic_update(self, ident: str, mac: str, b: dict) -> dict:
+        return self._nic_call(self.nics.update, ident, mac, b, b.get("scope") or "auto")
+
+    def nic_remove(self, ident: str, mac: str, scope: str) -> dict:
+        return self._nic_call(self.nics.remove, ident, mac, scope or "auto")
+
+    def host_nics(self) -> list[dict]:
+        return self._nic_call(self.nics.host_nics)
 
     # ------------------------------------------------------------------- USB
     def usb_devices(self) -> dict:

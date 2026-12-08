@@ -43,6 +43,9 @@ const P = {
   warn: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>',
   eject: '<path d="M5 15l7-9 7 9z"/><path d="M5 19h14"/>',
   down: '<path d="M6 9l6 6 6-6"/>',
+  cluster: '<rect x="9" y="2.5" width="6" height="6" rx="1.2"/><rect x="2.5" y="15.5" width="6" height="6" rx="1.2"/><rect x="15.5" y="15.5" width="6" height="6" rx="1.2"/><path d="M12 8.5v3.5M12 12l-6.5 3.5M12 12l6.5 3.5"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M14 9l2 2"/>',
+  file: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 13h6M9 17h6"/>',
   usb: '<circle cx="12" cy="19" r="2"/><path d="M12 17V4"/><path d="M10 6l2-2.5L14 6"/><path d="M12 13.5l-4-2.5V8.5"/><rect x="6.5" y="6" width="3" height="2.5"/><path d="M12 11l4-2.5V7.5"/><circle cx="16" cy="6" r="1.4"/>',
 };
 const icon = (name, size = 16, extra = '') =>
@@ -167,6 +170,7 @@ const routes = {
   networks: { title: 'Virtual networks', icon: 'net', render: viewNetworks },
   usb: { title: 'USB devices', icon: 'usb', render: viewUsb },
   hostnet: { title: 'Host network', icon: 'port', render: viewHostNet },
+  k8s: { title: 'Kubernetes', icon: 'cluster', render: viewK8s },
   jobs: { title: 'Downloads', icon: 'jobs', render: viewJobs },
 };
 
@@ -178,6 +182,7 @@ function renderNav() {
     networks: S.networks.length || '',
     usb: S.usbCount || '',
     jobs: S.jobs.filter((j) => j.status === 'running').length || '',
+    k8s: S.k8sCount || '',
   };
   $('#nav').innerHTML = Object.entries(routes).map(([k, r]) =>
     `<a href="#/${k}" class="${name === k ? 'active' : ''}">${icon(r.icon, 17)}<span>${r.title}</span><span class="count">${counts[k] ?? ''}</span></a>`).join('');
@@ -238,7 +243,7 @@ async function loadHost() {
 
 /* --------------------------------------------------------------- overview */
 async function viewOverview(first) {
-  await loadHost();
+  const [, hostNics] = await Promise.all([loadHost(), GET('/api/host/nics').catch(() => null)]);
   const h = S.host;
   const memUsed = h.mem_total - h.mem_free;
   const memP = pct(memUsed, h.mem_total);
@@ -288,9 +293,52 @@ async function viewOverview(first) {
           <dt>libvirt</dt><dd>${esc(h.libvirt_version)}</dd>
           <dt>CPU</dt><dd>${esc(h.cpu_model)} · ${h.cpus} threads @ ${h.mhz} MHz</dd>
           <dt>Memory</dt><dd>${bytes(h.mem_total)} total · ${bytes(h.mem_free)} free</dd>
+          ${hostNics ? `<dt>Network</dt><dd>${hostNicSummary(hostNics)}</dd>` : ''}
         </dl></div></div>
-    </div>`;
+    </div>
+    ${hostNics ? hostNicsCard(hostNics) : ''}`;
   $$('#live tr[data-uuid]').forEach((tr) => (tr.onclick = () => (location.hash = `#/machines/${tr.dataset.uuid}`)));
+}
+
+/* ------------------------------------------------------ host network interfaces */
+const isPhys = (n) => ['ethernet', 'wireless', 'veth'].includes(n.kind);
+function bitRate(bps) {
+  if (bps == null) return '…';
+  const b = bps * 8;
+  if (b < 1e3) return `${b.toFixed(0)} bit/s`;
+  if (b < 1e6) return `${(b / 1e3).toFixed(b < 1e4 ? 1 : 0)} kbit/s`;
+  if (b < 1e9) return `${(b / 1e6).toFixed(b < 1e7 ? 1 : 0)} Mbit/s`;
+  return `${(b / 1e9).toFixed(2)} Gbit/s`;
+}
+const linkSpeed = (mbps) => (!mbps ? '' : mbps >= 1000 ? `${mbps / 1000} Gb/s` : `${mbps} Mb/s`);
+
+function hostNicSummary(list) {
+  const phys = list.filter(isPhys);
+  const up = phys.filter((n) => n.carrier).length;
+  const drivers = [...new Set(phys.map((n) => n.driver).filter(Boolean))];
+  return `${phys.length} physical NIC${phys.length === 1 ? '' : 's'} · ${up} with link${drivers.length ? ` · <span class="mono">${drivers.map(esc).join(', ')}</span>` : ''}`;
+}
+
+function hostNicsCard(list) {
+  const rows = list.map((n) => {
+    const cap = n.speed ? (n.speed * 1e6) / 8 : null; // bytes/s at line rate
+    const bar = (rate) => (cap && rate != null ? `<div class="bar thin"><i style="width:${Math.min(100, (rate / cap) * 100).toFixed(1)}%"></i></div>` : '');
+    const role = n.master ? `<span class="badge raw">in ${esc(n.master)}</span>`
+      : n.libvirt_network ? `<span class="badge accent raw">libvirt: ${esc(n.libvirt_network)}</span>`
+      : n.kind === 'bond' ? '<span class="badge accent raw">bond</span>' : n.kind === 'bridge' ? '<span class="badge accent raw">bridge</span>' : '';
+    return `<tr>
+      <td><div class="name-cell"><div class="ico-box" style="${n.carrier ? 'color:var(--green)' : ''}">${icon(KIND_ICON[n.kind] || 'port', 15)}</div>
+        <div><div class="n">${esc(n.name)}</div><div class="s">${esc(n.driver || n.kind)}${n.mtu && n.mtu !== 1500 ? ` · MTU ${n.mtu}` : ''}</div></div></div></td>
+      <td><span class="dot ${n.carrier ? 'running' : n.up ? 'paused' : ''}" style="display:inline-block;margin-right:7px"></span>${n.carrier ? (linkSpeed(n.speed) || 'up') : n.up ? 'no link' : 'down'}</td>
+      <td class="hide-sm">${n.addresses.map((a) => `<span class="ip">${esc(a)}</span>`).join('') || '<span class="faint">—</span>'}</td>
+      <td class="hide-sm">${role}</td>
+      <td class="rate"><span>↓ ${bitRate(n.rx_rate)}</span>${bar(n.rx_rate)}</td>
+      <td class="rate"><span>↑ ${bitRate(n.tx_rate)}</span>${bar(n.tx_rate)}</td></tr>`;
+  }).join('');
+  return `<div class="card mt"><div class="card-head"><h3>Network interfaces</h3><span class="faint" style="font-size:12px">live traffic · bars show share of link speed</span><div class="spacer"></div>
+      <a href="#/hostnet" class="btn sm ghost">Configure ${icon('back', 12, 'style="transform:rotate(180deg)"')}</a></div>
+    ${list.length ? `<div class="table-wrap"><table class="t"><thead><tr><th>Interface</th><th>Link</th><th class="hide-sm">Addresses</th><th class="hide-sm">Role</th><th>Receive</th><th>Transmit</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>` : '<div class="empty" style="padding:24px">No network interfaces found.</div>'}</div>`;
 }
 
 /* --------------------------------------------------------------- machines */
@@ -530,14 +578,11 @@ async function renderTab(d, tab, first) {
           <div class="card-body" style="padding-top:4px;padding-bottom:4px"><div class="list">
           ${d.disks.map((x) => driveRow(d, x)).join('') || '<div class="list-item faint">No disks</div>'}
         </div></div></div>
-        <div class="card mt"><div class="card-head"><h3>Network</h3></div><div class="card-body" style="padding-top:4px;padding-bottom:4px"><div class="list">
-          ${d.nics.map((n) => `<div class="list-item"><div class="ico-box">${icon('net', 16)}</div>
-            <div class="grow"><div class="t1">${esc(n.source || n.type)} <span class="faint" style="font-weight:400">· ${esc(n.model || '')}</span></div><div class="t2">${esc(n.mac || '')}</div></div>
-            <div>${n.ips.map((ip) => `<span class="ip">${esc(ip)}</span>`).join('') || (d.active ? '<span class="faint" style="font-size:12px">no lease</span>' : '')}</div></div>`).join('') || '<div class="list-item faint">No interfaces</div>'}
-        </div></div></div>
+        ${nicCardHtml(d)}
         ${usbCardHtml(d)}
       </div></div>`;
     $$('[data-cd]', el).forEach((b) => (b.onclick = () => changeMedia(d, b.dataset.cd)));
+    bindNicCard(d, el);
     $$('[data-eject]', el).forEach((b) => (b.onclick = () => ejectDrive(d, b.dataset.eject)));
     $$('[data-eject-more]', el).forEach((b) => (b.onclick = () => ejectMenu(d, b.dataset.ejectMore, b)));
     if ($('#eject-all', el)) $('#eject-all', el).onclick = () => ejectAll(d);
@@ -1110,6 +1155,134 @@ function usbBadges(u) {
     + `${!u.present ? '<span class="badge paused" title="Not plugged into the host right now">not plugged in</span>' : ''}`;
 }
 
+/* ------------------------------------------------------- machine NICs */
+const NIC_TYPE_LABEL = { network: 'virtual network', bridge: 'host bridge', direct: 'macvtap' };
+const NIC_MODELS = {
+  virtio: 'virtio — fastest, needs virtio drivers (Linux/BSD built in; Windows: virtio-win)',
+  e1000e: 'e1000e — Intel 82574, works in Windows without extra drivers',
+  e1000: 'e1000 — Intel 82540, for very old guests',
+  rtl8139: 'rtl8139 — Realtek, maximum compatibility, slow',
+  vmxnet3: 'vmxnet3 — VMware paravirtual, for appliances that expect it',
+};
+
+function nicLabel(n) {
+  return `${esc(n.source || '?')} <span class="faint" style="font-weight:400">· ${esc(NIC_TYPE_LABEL[n.type] || n.type)}${n.mode && n.mode !== 'bridge' ? ` (${esc(n.mode)})` : ''} · ${esc(n.model || '')}${n.queues ? ` · ${n.queues} queues` : ''}</span>`;
+}
+
+function nicCardHtml(d) {
+  const rows = d.nic_rows || [];
+  const pend = (p) => Object.entries(p).map(([k, v]) => `${k === 'mac' ? 'MAC' : k} → ${esc(v)}`).join(', ');
+  return `<div class="card mt"><div class="card-head"><h3>Network</h3><div class="spacer"></div>
+      ${d.persistent || d.active ? `<button class="btn sm" data-nic-add>${icon('plus', 13)} Add interface</button>` : ''}</div>
+    <div class="card-body" style="padding-top:4px;padding-bottom:4px"><div class="list">
+    ${rows.map((n) => `<div class="list-item"><div class="ico-box" style="${n.in_live && n.link === 'up' ? 'color:var(--green)' : ''}">${icon(n.type === 'bridge' ? 'bridge' : n.type === 'direct' ? 'port' : 'net', 16)}</div>
+      <div class="grow"><div class="t1">${nicLabel(n)}
+          ${n.link === 'down' ? ' <span class="badge paused raw">cable unplugged</span>' : ''}
+          ${n.in_live && !n.in_config && d.persistent ? ' <span class="badge raw" title="Will be gone after a restart">running only</span>' : ''}
+          ${!n.in_live && d.active ? ' <span class="badge accent raw" title="Added to the configuration; appears after a restart">after restart</span>' : ''}</div>
+        <div class="t2">${esc(n.mac || '')}${n.target ? ` · ${esc(n.target)}` : ''}</div>
+        ${Object.keys(n.pending || {}).length ? `<div class="nic-pending">${icon('restore', 12)} after restart: ${pend(n.pending)}</div>` : ''}</div>
+      <div class="nic-ips">${(n.ips || []).map((ip) => `<span class="ip">${esc(ip)}</span>`).join('') || (d.active && n.in_live ? '<span class="faint" style="font-size:12px">no lease</span>' : '')}</div>
+      ${n.editable ? `<button class="btn sm" data-nic-edit="${esc(n.mac)}">Edit</button>
+        <button class="btn sm icon danger" data-nic-rm="${esc(n.mac)}" title="Remove interface">${icon('trash', 13)}</button>`
+        : '<span class="faint" style="font-size:12px" title="Edit this one in the XML tab">XML only</span>'}</div>`).join('')
+      || `<div class="list-item faint">No network interfaces — add one to connect this machine.</div>`}
+    </div></div></div>`;
+}
+
+function bindNicCard(d, el) {
+  const add = $('[data-nic-add]', el);
+  if (add) add.onclick = () => nicEditor(d);
+  $$('[data-nic-edit]', el).forEach((b) => (b.onclick = () => nicEditor(d, (d.nic_rows || []).find((n) => n.mac === b.dataset.nicEdit))));
+  $$('[data-nic-rm]', el).forEach((b) => (b.onclick = () => nicRemove(d, (d.nic_rows || []).find((n) => n.mac === b.dataset.nicRm))));
+}
+
+function nicResultToast(r, okMsg) {
+  if (r.notes && r.notes.length) r.notes.forEach((m) => toast(m, ''));
+  else toast(okMsg, 'ok');
+}
+
+async function nicEditor(d, n = null) {
+  let src;
+  try { src = await GET('/api/nic-sources'); } catch (e) { return toast(e.message, 'bad'); }
+  const editing = !!n;
+  // While a change is pending, edit what the machine will have after the restart.
+  const cur = n ? { ...n, ...(n.pending || {}) } : { type: src.networks.length ? 'network' : 'bridge', model: 'virtio', link: 'up' };
+  if (!editing && !src.networks.length && !src.bridges.length) cur.type = 'direct';
+  const scoped = d.active && d.persistent;
+  const opt = (v, label, sel) => `<option value="${esc(v)}" ${sel ? 'selected' : ''}>${label}</option>`;
+  const lists = {
+    network: src.networks.map((x) => opt(x.name, `${esc(x.name)} (${esc(x.mode)})${x.active ? '' : ' — inactive'}`, cur.type === 'network' && cur.source === x.name)).join(''),
+    bridge: src.bridges.map((x) => opt(x.name, `${esc(x.name)}${x.addresses.length ? ` · ${esc(x.addresses[0])}` : ''}`, cur.type === 'bridge' && cur.source === x.name)).join(''),
+    direct: src.devices.map((x) => opt(x.name, `${esc(x.name)} · ${esc(x.driver || x.kind)}${x.speed ? ` · ${linkSpeed(x.speed)}` : ''}${x.carrier ? '' : ' · no link'}`, cur.type === 'direct' && cur.source === x.name)).join(''),
+  };
+  // keep the current source selectable even if it's gone from the host
+  if (editing && cur.source && !lists[cur.type].includes(`value="${esc(cur.source)}"`)) lists[cur.type] = opt(cur.source, `${esc(cur.source)} (not found)`, true) + lists[cur.type];
+  const empty = { network: 'No virtual networks — create one under Virtual networks', bridge: 'No host bridges — create one under Host network', direct: 'No free host interfaces' };
+  const r = await modal({
+    title: editing ? `Edit interface ${n.mac}` : `Add network interface · ${d.name}`, submit: editing ? 'Save' : 'Add interface', wide: true,
+    body: `
+      <div class="field"><label>Connect to</label><div class="choice">
+        <label><input type="radio" name="type" value="network" ${cur.type === 'network' ? 'checked' : ''}><b>Virtual network</b><span>libvirt NAT / isolated network</span></label>
+        <label><input type="radio" name="type" value="bridge" ${cur.type === 'bridge' ? 'checked' : ''}><b>Host bridge</b><span>straight onto a LAN via a bridge</span></label>
+        <label><input type="radio" name="type" value="direct" ${cur.type === 'direct' ? 'checked' : ''}><b>Direct (macvtap)</b><span>on a physical port, no bridge</span></label>
+      </div></div>
+      ${['network', 'bridge', 'direct'].map((t) => `<div class="field" data-src="${t}" ${cur.type === t ? '' : 'hidden'}><label>${{ network: 'Network', bridge: 'Bridge', direct: 'Host interface' }[t]}</label>
+        ${lists[t] ? `<select class="input" name="src_${t}">${lists[t]}</select>` : `<div class="faint">${empty[t]}</div>`}</div>`).join('')}
+      <div class="field" data-src="direct" ${cur.type === 'direct' ? '' : 'hidden'}><label>macvtap mode</label><select class="input" name="mode">
+        ${opt('bridge', 'bridge — VMs on this port can reach each other (the host can\'t reach them over this port)', (cur.mode || 'bridge') === 'bridge')}
+        ${opt('vepa', 'vepa — all traffic goes via the external switch', cur.mode === 'vepa')}
+        ${opt('private', 'private — VMs on this port are isolated from each other', cur.mode === 'private')}
+        ${opt('passthrough', 'passthrough — this VM owns the port exclusively', cur.mode === 'passthrough')}</select></div>
+      <div class="row2">
+        <div class="field"><label>Model</label><select class="input" name="model">${Object.entries(NIC_MODELS).map(([k, l]) => opt(k, l, cur.model === k)).join('')}</select></div>
+        <div class="field" data-virtio><label>Queues (virtio multiqueue)</label><input class="input" type="number" name="queues" min="1" max="${Math.max(1, d.vcpus)}" value="${cur.queues || 1}">
+          <div class="help">Up to the vCPU count (${d.vcpus}). Raise it for 10 GbE throughput, e.g. a firewall.</div></div>
+      </div>
+      <div class="field"><label>MAC address</label><div style="display:flex;gap:8px"><input class="input mono" name="mac" value="${esc(cur.mac || '')}" placeholder="automatic (52:54:00:…)">
+        <button type="button" class="btn" data-mac-gen title="Generate a new one">${icon('refresh', 14)}</button></div></div>
+      <label class="check"><input type="checkbox" name="link_up" ${cur.link !== 'down' ? 'checked' : ''}> Connected <span class="faint">— untick to “unplug the cable” without removing the interface</span></label>
+      ${scoped ? `<div class="field"><label>Apply</label><select class="input" name="scope">
+        <option value="auto">Now and after restarts</option>
+        <option value="live">Now only — back to the saved setting after a restart</option>
+        <option value="config">After the next restart only</option></select>
+        <div class="help">Link state and switching to another network/bridge apply instantly. Model, MAC, queues or connection type apply after a restart.</div></div>` : ''}`,
+    onMount: (f) => {
+      const sync = () => {
+        const t = f.querySelector('input[name=type]:checked').value;
+        $$('[data-src]', f).forEach((x) => (x.hidden = x.dataset.src !== t));
+        $('[data-virtio]', f).hidden = f.model.value !== 'virtio';
+      };
+      f.addEventListener('change', sync);
+      sync();
+      $('[data-mac-gen]', f).onclick = () => { const h = () => Math.floor(Math.random() * 256).toString(16).padStart(2, '0'); f.mac.value = `52:54:00:${h()}:${h()}:${h()}`; };
+    },
+    onSubmit: (v) => {
+      const type = v.type;
+      const source = v[`src_${type}`];
+      if (!source) throw new Error(empty[type]);
+      const spec = { type, source, model: v.model, link: v.link_up ? 'up' : 'down', scope: v.scope || 'auto' };
+      if (type === 'direct') spec.mode = v.mode;
+      if (v.model === 'virtio' && +v.queues > 1) spec.queues = +v.queues;
+      if (v.mac.trim()) spec.mac = v.mac.trim().toLowerCase();
+      return editing ? api('PUT', `/api/domains/${d.uuid}/nics/${enc(n.mac)}`, spec) : POST(`/api/domains/${d.uuid}/nics`, spec);
+    },
+  });
+  if (r) { nicResultToast(r, editing ? 'Interface updated' : 'Interface added'); navigate(); }
+}
+
+async function nicRemove(d, n) {
+  const scoped = d.active && d.persistent;
+  const r = await modal({
+    title: 'Remove network interface?', submit: 'Remove', danger: true,
+    body: `<p>Remove <b>${esc(n.source)}</b> (${esc(n.mac)}) from <b>${esc(d.name)}</b>.${d.active ? ' The guest sees the NIC disappear, like pulling a card out.' : ''}</p>
+      ${scoped ? `<div class="field"><label>Apply</label><select class="input" name="scope">
+        <option value="auto">Now and after restarts</option><option value="live">Now only</option><option value="config">After the next restart only</option></select></div>` : ''}`,
+    onSubmit: (v) => api('DELETE', `/api/domains/${d.uuid}/nics/${enc(n.mac)}?scope=${enc(v.scope || 'auto')}`),
+  });
+  if (r) { nicResultToast(r, 'Interface removed'); navigate(); }
+}
+
 function usbCardHtml(d) {
   const list = d.usb || [];
   return `<div class="card mt"><div class="card-head"><h3>USB devices</h3><div class="spacer"></div>
@@ -1226,6 +1399,228 @@ function drawUsb() {
 }
 
 /* -------------------------------------------------------------- networks */
+/* ------------------------------------------------------------ kubernetes */
+const K8S_STATE = {
+  creating: ['Creating', 'accent', 'OpenTofu is creating the network, disks and machines'],
+  updating: ['Updating', 'accent', 'OpenTofu is applying changes'],
+  destroying: ['Destroying', 'paused', 'OpenTofu is removing the machines'],
+  provisioned: ['Installing', 'accent', 'Machines are up; Kubernetes is being installed'],
+  bootstrapping: ['Installing', 'accent', 'Waiting for every node to become Ready'],
+  ready: ['Ready', 'running', 'All nodes are Ready'],
+  failed: ['Failed', 'crashed', 'OpenTofu failed — see the log, fix the cause, then Retry'],
+  'node-failed': ['Node failed', 'crashed', 'A node could not install Kubernetes — see its error below'],
+  interrupted: ['Interrupted', 'paused', 'VirtDeck restarted during an operation — Retry to continue'],
+  'destroy-failed': ['Destroy failed', 'crashed', 'Retry to finish removing it'],
+};
+const PHASE_LABEL = { preparing: 'Preparing OS', packages: 'Installing packages', pulling: 'Pulling images', init: 'kubeadm init',
+  network: 'Network plugin', storage: 'Storage class', waiting: 'Waiting for API', joining: 'Joining', ready: 'Bootstrapped', failed: 'Failed' };
+const k8sBadge = (st) => { const [l, cls] = K8S_STATE[st] || [st, '']; return `<span class="badge ${cls} raw">${esc(l)}</span>`; };
+const k8sBusy = (st) => ['creating', 'updating', 'destroying', 'provisioned', 'bootstrapping'].includes(st);
+
+async function viewK8s(first) {
+  const name = current.params[0];
+  if (name) return viewK8sCluster(name, first);
+  const info = await GET('/api/k8s');
+  S.k8s = info;
+  S.k8sCount = info.clusters.length;
+  renderNav();
+  if (first) {
+    $('#view').innerHTML = `<div class="page-head"><div><h1>Kubernetes</h1><div class="sub">Complete kubeadm clusters on libvirt, built with OpenTofu</div></div><div class="spacer"></div>
+      <button class="btn primary" id="k8s-new" ${info.tofu ? '' : 'disabled title="Install OpenTofu first"'}>${icon('plus')} New cluster</button></div>
+      <div id="k8s-tofu"></div><div class="card" id="live"></div>`;
+    $('#k8s-new').onclick = () => k8sCreate(info);
+  }
+  $('#k8s-tofu').innerHTML = info.tofu ? '' : `<div class="callout warn">${icon('warn', 18)}<div><b>OpenTofu is not installed.</b> VirtDeck runs <span class="mono">tofu</span> to create clusters.
+      From the VirtDeck source folder run <span class="mono">sudo ./install.sh --with-k8s</span>: it installs OpenTofu and ssh-keygen and keeps your settings.
+      ${info.ssh_keygen ? '' : '<br>ssh-keygen is missing too, so clusters will get no generated SSH key (you can still paste your own).'}</div></div>`;
+  $('#live').innerHTML = info.clusters.length ? `<div class="table-wrap"><table class="t"><thead><tr><th>Cluster</th><th>State</th><th>Nodes</th><th class="hide-sm">API endpoint</th><th class="hide-sm">Network</th><th></th></tr></thead><tbody>
+    ${info.clusters.map((c) => `<tr data-k8s="${esc(c.name)}"><td><div class="name-cell"><div class="ico-box">${icon('cluster', 15)}</div><div><div class="n">${esc(c.name)}</div>
+        <div class="s">Kubernetes ${esc(c.kubernetes)} · ${esc(c.cni)}</div></div></div></td>
+      <td>${k8sBadge(c.state)}${c.running ? ' <span class="spinner"></span>' : ''}</td>
+      <td>${c.control_planes} control plane${c.control_planes > 1 ? 's' : ''} · ${c.workers} worker${c.workers === 1 ? '' : 's'}</td>
+      <td class="mono hide-sm">${esc(c.endpoint)}:6443</td>
+      <td class="hide-sm">${c.network.mode === 'nat' ? `NAT <span class="mono">${esc(c.network.cidr)}</span>` : `bridge <span class="mono">${esc(c.network.name)}</span>`}</td>
+      <td class="actions"><a class="btn sm" href="#/k8s/${enc(c.name)}">Open</a></td></tr>`).join('')}
+    </tbody></table></div>` : `<div class="empty">${icon('cluster', 34)}<h3>No clusters yet</h3>
+      <div>A cluster is a set of machines with kubeadm, containerd and a network plugin, ready for <span class="mono">kubectl</span>.</div></div>`;
+  $$('#live tr[data-k8s]').forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest('a')) location.hash = `#/k8s/${enc(tr.dataset.k8s)}`; }));
+}
+
+async function k8sCreate(info) {
+  let pools = [];
+  try { pools = (await GET('/api/pools')).filter((p) => p.active); } catch { /* */ }
+  const opt = (v, l, sel) => `<option value="${esc(v)}" ${sel ? 'selected' : ''}>${l}</option>`;
+  const size = (role, d) => `<div class="row3">
+      <div class="field"><label>vCPUs</label><input class="input" type="number" name="${role}_vcpus" min="${role === 'cp' ? 2 : 1}" max="64" value="${d[0]}"></div>
+      <div class="field"><label>Memory (MiB)</label><input class="input" type="number" name="${role}_mem" min="${role === 'cp' ? 2048 : 1024}" step="512" value="${d[1]}"></div>
+      <div class="field"><label>Disk (GiB)</label><input class="input" type="number" name="${role}_disk" min="10" value="${d[2]}"></div></div>`;
+  const r = await modal({
+    title: 'New Kubernetes cluster', submit: 'Create cluster', wide: true,
+    body: `
+      <div class="row2">
+        <div class="field"><label>Name</label><input class="input" name="name" placeholder="lab" required pattern="[a-z][a-z0-9-]{0,18}[a-z0-9]" maxlength="20">
+          <div class="help">Machines are named <span class="mono">&lt;name&gt;-cp1</span>, <span class="mono">&lt;name&gt;-w1</span>…</div></div>
+        <div class="field"><label>Kubernetes</label><select class="input" name="kubernetes">${info.versions.map((v) => opt(v, `v${v}`, v === info.default_version)).join('')}</select></div>
+      </div>
+      <div class="row2">
+        <div class="field"><label>Control planes</label><div class="choice">
+          <label><input type="radio" name="control_planes" value="1" checked><b>1</b><span>simple</span></label>
+          <label><input type="radio" name="control_planes" value="3"><b>3 (HA)</b><span>floating API address via kube-vip ${esc(info.addons.kube_vip)}</span></label></div></div>
+        <div class="field"><label>Workers</label><input class="input" type="number" name="workers" min="0" max="50" value="2">
+          <div class="help">0 = workloads run on the control plane. You can add or remove workers later.</div></div>
+      </div>
+      <details class="adv" open><summary>Machine sizes</summary>
+        <div class="sub-label">Control plane</div>${size('cp', [2, 4096, 30])}
+        <div class="sub-label" data-wsize>Worker</div><div data-wsize>${size('w', [2, 4096, 40])}</div>
+      </details>
+      <div class="field"><label>Network</label><div class="choice">
+        <label><input type="radio" name="net_mode" value="nat" checked><b>New NAT network</b><span>private subnet; reachable from this host</span></label>
+        <label><input type="radio" name="net_mode" value="bridge" ${info.bridges.length ? '' : 'disabled'}><b>Host bridge</b><span>${info.bridges.length ? 'nodes get addresses on your LAN' : 'no host bridges — create one under Host network'}</span></label></div></div>
+      <div data-net="nat"><div class="field"><label>Subnet</label><input class="input mono" name="cidr" value="${esc(info.suggested_cidr)}">
+        <div class="help">Gateway .1 · API address .5 (HA) · control planes .11+ · workers .21+. Must not overlap ${esc(info.pod_cidr)} (pods) or ${esc(info.service_cidr)} (services).</div></div></div>
+      <div data-net="bridge" hidden>
+        <div class="row2"><div class="field"><label>Bridge</label><select class="input" name="bridge">${info.bridges.map((b) => opt(b.name, `${esc(b.name)}${b.addresses.length ? ` · ${esc(b.addresses[0])}` : ''}`)).join('')}</select></div>
+          <div class="field"><label>First address</label><input class="input mono" name="first_ip" placeholder="192.168.1.200">
+            <div class="help">Used in order: API address (HA), control planes, then workers. Keep them out of your DHCP range.</div></div></div>
+        <div class="row3"><div class="field"><label>Prefix length</label><input class="input" type="number" name="prefix" min="8" max="30" value="24"></div>
+          <div class="field"><label>Gateway</label><input class="input mono" name="gateway" placeholder="192.168.1.1"></div>
+          <div class="field"><label>DNS servers</label><input class="input mono" name="dns" placeholder="same as gateway"></div></div>
+      </div>
+      <div class="row2">
+        <div class="field"><label>Network plugin (CNI)</label><select class="input" name="cni">
+          ${opt('calico', `Calico ${esc(info.addons.calico)} — network policies`, true)}${opt('flannel', `Flannel ${esc(info.addons.flannel)} — simple overlay`)}</select></div>
+        <div class="field"><label>Storage pool</label><select class="input" name="pool">${pools.map((p) => opt(p.name, `${esc(p.name)} · ${bytes(p.available)} free`, p.name === 'default')).join('') || opt('default', 'default')}</select></div>
+      </div>
+      <div class="field"><label>Base image</label><select class="input" name="image">${info.images.map((i) => opt(i.id, esc(i.label), true)).join('')}${opt('custom', 'Custom — URL or file on this host')}</select>
+        <input class="input mono mt-s" name="image_custom" placeholder="https://… or /var/lib/images/ubuntu.img" hidden>
+        <div class="help">Downloaded once (≈600 MB) and cached. Custom images must be Ubuntu-compatible (apt, cloud-init, qcow2).</div></div>
+      <label class="check"><input type="checkbox" name="local_path" checked> Default storage class <span class="faint">— local-path provisioner ${esc(info.addons.local_path)}, volumes on the node's disk</span></label>
+      <label class="check"><input type="checkbox" name="autostart" checked> Start the machines when the host boots</label>
+      <div class="field"><label>SSH public keys <span class="faint">(optional, one per line)</span></label><textarea class="input mono" name="ssh_keys" rows="2" placeholder="ssh-ed25519 AAAA… you@laptop"></textarea>
+        <div class="help">${info.ssh_keygen ? 'VirtDeck also generates a key you can download.' : 'ssh-keygen is not installed, so paste a key to be able to log in over SSH (the console always works).'}</div></div>
+      <div class="k8s-sum" data-sum></div>`,
+    onMount: (f) => {
+      const sync = () => {
+        const mode = f.querySelector('input[name=net_mode]:checked').value;
+        $$('[data-net]', f).forEach((x) => (x.hidden = x.dataset.net !== mode));
+        f.image_custom.hidden = f.image.value !== 'custom';
+        const cps = +f.querySelector('input[name=control_planes]:checked').value, w = Math.max(0, +f.workers.value || 0);
+        $$('[data-wsize]', f).forEach((x) => (x.hidden = w === 0));
+        const cpu = cps * +f.cp_vcpus.value + w * +f.w_vcpus.value, mem = cps * +f.cp_mem.value + w * +f.w_mem.value, disk = cps * +f.cp_disk.value + w * +f.w_disk.value;
+        $('[data-sum]', f).innerHTML = `${icon('cluster', 15)} Creates <b>${cps + w} machines</b>: ${cpu} vCPUs · ${(mem / 1024).toFixed(1)} GiB memory · up to ${disk} GiB disk (thin-provisioned)`;
+      };
+      f.addEventListener('input', sync); f.addEventListener('change', sync); sync();
+    },
+    onSubmit: (v) => POST('/api/k8s/clusters', {
+      name: v.name.trim().toLowerCase(), kubernetes: v.kubernetes, control_planes: +v.control_planes, workers: +v.workers, cni: v.cni,
+      local_path: v.local_path, autostart: v.autostart, pool: v.pool, ssh_keys: v.ssh_keys,
+      image: v.image === 'custom' ? v.image_custom.trim() : v.image,
+      sizes: { controlplane: { vcpus: +v.cp_vcpus, memory_mib: +v.cp_mem, disk_gib: +v.cp_disk }, worker: { vcpus: +v.w_vcpus, memory_mib: +v.w_mem, disk_gib: +v.w_disk } },
+      network: v.net_mode === 'nat' ? { mode: 'nat', cidr: v.cidr } : { mode: 'bridge', bridge: v.bridge, first_ip: v.first_ip, prefix: +v.prefix, gateway: v.gateway, dns: v.dns || v.gateway },
+    }),
+  });
+  if (r) { toast(`Creating cluster ${r.name}`, 'ok'); location.hash = `#/k8s/${enc(r.name)}`; }
+}
+
+async function viewK8sCluster(name, first) {
+  const seq = navSeq;
+  const c = await GET(`/api/k8s/clusters/${enc(name)}`);
+  if (stale(seq)) return;
+  const base = `/api/k8s/clusters/${enc(name)}`;
+  if (first) {
+    S.k8sLog = { offset: 0 };
+    $('#view').innerHTML = `<div class="page-head"><a href="#/k8s" class="btn icon ghost" title="All clusters">${icon('back')}</a>
+        <div><h1>${esc(name)}</h1><div class="sub" id="k8s-sub"></div></div><div class="spacer"></div>
+        <a class="btn" href="${base}/kubeconfig" download>${icon('file', 14)} kubeconfig</a>
+        <button class="btn icon" id="k8s-more" title="More">${icon('more', 16)}</button></div>
+      <div id="k8s-state"></div>
+      <div class="grid two mt"><div class="card"><div class="card-head"><h3>Cluster</h3></div><div class="card-body"><dl class="kv" id="k8s-kv"></dl></div></div>
+        <div class="card"><div class="card-head"><h3>Connect</h3></div><div class="card-body" id="k8s-connect"></div></div></div>
+      <div class="card mt"><div class="card-head"><h3>Nodes</h3><div class="spacer"></div><button class="btn sm" id="k8s-scale">${icon('plus', 13)} Workers…</button></div><div id="k8s-nodes"></div></div>
+      <div class="card mt"><div class="card-head"><h3>OpenTofu &amp; bootstrap log</h3><div class="spacer"></div>
+        <label class="check" style="margin:0"><input type="checkbox" id="k8s-follow" checked> follow</label></div>
+        <pre class="logbox" id="k8s-log"></pre></div>`;
+    $('#k8s-more').onclick = (e) => menu(e.currentTarget, [
+      { label: 'Download SSH key', icon: 'key', disabled: !S.k8sCur?.ssh_key, run: () => (location.href = `${base}/ssh-key`) },
+      { label: 'Download OpenTofu project', icon: 'code', run: () => (location.href = `${base}/project.zip`) },
+      { label: 'Retry', icon: 'refresh', disabled: !['failed', 'interrupted', 'destroy-failed', 'node-failed'].includes(S.k8sCur?.state) || S.k8sCur?.running,
+        run: () => run(() => POST(`${base}/retry`), 'Retrying') },
+      '-',
+      { label: 'Destroy cluster…', icon: 'trash', danger: true, disabled: S.k8sCur?.running, run: () => k8sDestroy(name) },
+      { label: 'Forget (keep machines)…', icon: 'x', danger: true, disabled: S.k8sCur?.running, run: async () => {
+        if (await confirmBox('Forget cluster?', `Remove VirtDeck's record of <b>${esc(name)}</b> (state, certificates, keys) but leave its machines, disks and network alone. Use this only if you already removed them yourself.`, 'Forget')) {
+          await run(() => api('DELETE', `${base}?forget=1`), 'Forgotten'); location.hash = '#/k8s'; } } },
+    ]);
+    $('#k8s-scale').onclick = () => k8sScale(S.k8sCur);
+  }
+  S.k8sCur = c;
+  const [label, , hint] = K8S_STATE[c.state] || [c.state, '', ''];
+  $('#k8s-sub').innerHTML = `${k8sBadge(c.state)} Kubernetes ${esc(c.api.version || `v${c.kubernetes}`)} · ${esc(c.cni)}`;
+  $('#k8s-state').innerHTML = c.state === 'ready' ? '' : `<div class="callout ${['failed', 'node-failed', 'destroy-failed'].includes(c.state) ? 'bad' : k8sBusy(c.state) ? 'info' : 'warn'}">
+      ${k8sBusy(c.state) ? '<span class="spinner"></span>' : icon('warn', 18)}<div><b>${esc(label)}</b> — ${esc(c.message || hint)}</div></div>`;
+  const net = c.network;
+  $('#k8s-kv').innerHTML = `<dt>API endpoint</dt><dd class="mono">https://${esc(c.endpoint)}:6443${c.control_planes > 1 ? ' <span class="faint">(kube-vip)</span>' : ''}</dd>
+    <dt>Nodes</dt><dd>${c.api.reachable ? `${c.api.ready}/${c.control_planes + c.workers} Ready` : `${c.control_planes + c.workers} planned`}</dd>
+    <dt>Network</dt><dd>${net.mode === 'nat' ? `NAT <span class="mono">${esc(net.cidr)}</span> (libvirt network <span class="mono">${esc(net.name)}</span>)` : `bridge <span class="mono">${esc(net.name)}</span> · ${esc(net.cidr)}`}</dd>
+    <dt>Pods / services</dt><dd class="mono">10.244.0.0/16 · 10.96.0.0/12</dd>
+    <dt>Sizes</dt><dd>control plane ${c.sizes.controlplane.vcpus} vCPU · ${c.sizes.controlplane.memory_mib} MiB · ${c.sizes.controlplane.disk_gib} GiB${c.workers ? `<br>worker ${c.sizes.worker.vcpus} vCPU · ${c.sizes.worker.memory_mib} MiB · ${c.sizes.worker.disk_gib} GiB` : ''}</dd>
+    <dt>Storage class</dt><dd>${c.local_path ? 'local-path (default)' : 'none'}</dd>`;
+  const first_ip = c.nodes[0]?.ip || c.endpoint;
+  $('#k8s-connect').innerHTML = `<p class="faint" style="margin-top:0">Download the kubeconfig, then:</p>
+    <pre class="code">kubectl --kubeconfig ${esc(name)}.kubeconfig get nodes</pre>
+    <p class="faint">Nodes: user <span class="mono">ubuntu</span>${c.ssh_key ? ` — <span class="mono">ssh -i ${esc(name)}-id_ed25519 ubuntu@${esc(first_ip)}</span>` : ''}.
+      Console password <span class="mono pw" data-pw>••••••••</span> <button class="btn sm ghost" data-pw-show>show</button></p>
+    ${net.mode === 'nat' ? '<p class="faint" style="margin-bottom:0">The NAT network is reachable from this host. From other computers, use a host bridge network instead, or route to it.</p>' : ''}`;
+  $('[data-pw-show]').onclick = (e) => { $('[data-pw]').textContent = c.password; e.target.remove(); };
+  const phaseHtml = (n) => {
+    if (!n.phase) return '<span class="faint">—</span>';
+    const p = n.phase;
+    return p.phase === 'failed' ? `<span class="badge crashed raw" title="${esc(p.detail)}">failed</span> <button class="btn sm ghost" data-err="${esc(n.name)}">why?</button>`
+      : `<span class="badge ${p.phase === 'ready' ? 'running' : 'accent'} raw">${esc(PHASE_LABEL[p.phase] || p.phase)}</span>`;
+  };
+  $('#k8s-nodes').innerHTML = `<div class="table-wrap"><table class="t"><thead><tr><th>Node</th><th>Role</th><th>Address</th><th>Machine</th><th>Bootstrap</th><th>Kubernetes</th></tr></thead><tbody>
+    ${c.nodes.map((n) => `<tr><td><div class="name-cell"><div class="ico-box">${icon(n.role === 'controlplane' ? 'cluster' : 'vm', 15)}</div><div>
+        <div class="n">${n.vm.exists ? `<a href="#/machines/${enc(n.vm.uuid)}">${esc(n.name)}</a>` : esc(n.name)}</div><div class="s">${n.vcpus} vCPU · ${n.memory_mib} MiB</div></div></div></td>
+      <td>${n.role === 'controlplane' ? 'control plane' : 'worker'}</td><td class="mono">${esc(n.ip)}</td>
+      <td>${n.vm.exists ? `<span class="dot ${n.vm.active ? 'running' : ''}" style="display:inline-block;margin-right:6px"></span>${n.vm.active ? 'running' : 'stopped'}` : '<span class="faint">not created</span>'}</td>
+      <td>${phaseHtml(n)}</td>
+      <td>${n.k8s ? `<span class="badge ${n.k8s.ready ? 'running' : 'paused'} raw">${n.k8s.ready ? 'Ready' : 'NotReady'}</span> <span class="faint mono">${esc(n.k8s.version || '')}</span>` : '<span class="faint">not joined</span>'}</td></tr>`).join('')}
+    </tbody></table></div>`;
+  $$('[data-err]').forEach((b) => (b.onclick = () => {
+    const n = c.nodes.find((x) => x.name === b.dataset.err);
+    modal({ title: `${n.name} failed`, submit: null, cancel: 'Close', wide: true,
+      body: `<p>The bootstrap script stopped on this node. The full log is <span class="mono">/var/log/virtdeck-k8s.log</span> on the node (open its console).</p><pre class="logbox">${esc(n.phase.detail)}</pre>` });
+  }));
+  $('#k8s-scale').disabled = c.running || ['creating', 'destroying', 'failed'].includes(c.state);
+  // log: append only what's new
+  try {
+    const lg = await GET(`${base}/log?offset=${S.k8sLog.offset}`);
+    if (stale(seq)) return;
+    const box = $('#k8s-log');
+    if (lg.offset < S.k8sLog.offset || !S.k8sLog.offset) box.textContent = '';
+    if (lg.text) box.textContent += lg.text;
+    S.k8sLog.offset = lg.offset;
+    if ($('#k8s-follow').checked) box.scrollTop = box.scrollHeight;
+  } catch { /* log is optional */ }
+}
+
+async function k8sScale(c) {
+  const r = await modal({
+    title: `Workers · ${c.name}`, submit: 'Apply',
+    body: `<div class="field"><label>Number of workers</label><input class="input" type="number" name="workers" min="0" max="50" value="${c.workers}">
+      <div class="help">Adding creates <span class="mono">${esc(c.name)}-w${c.workers + 1}</span>… which join automatically.
+      Removing deletes the highest-numbered workers: VirtDeck removes them from Kubernetes first (their pods move to other nodes), then deletes the machines and disks.</div></div>`,
+    onSubmit: (v) => POST(`/api/k8s/clusters/${enc(c.name)}/scale`, { workers: +v.workers }),
+  });
+  if (r) { toast('Scaling…', 'ok'); navigate(); }
+}
+
+async function k8sDestroy(name) {
+  if (!(await confirmBox('Destroy cluster?', `This deletes every machine of <b>${esc(name)}</b>, their disks${S.k8sCur?.network.mode === 'nat' ? ', its NAT network' : ''} and the cluster's certificates. Workloads and data in it are lost.`, 'Destroy'))) return;
+  await run(() => api('DELETE', `/api/k8s/clusters/${enc(name)}`), 'Destroying cluster');
+  navigate();
+}
+
 async function viewNetworks(first) {
   S.networks = await GET('/api/networks');
   renderNav();

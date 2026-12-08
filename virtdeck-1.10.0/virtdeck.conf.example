@@ -37,3 +37,8 @@ THREADS=32
 USERNAME="admin"
 PASSWORD_HASH=""
 SECRET_KEY=""
+
+# Kubernetes page (optional). OpenTofu is found on PATH or in /usr/local/bin;
+# install it with `./install.sh --with-k8s`.
+#TOFU_BIN="/usr/local/bin/tofu"
+#K8S_DIR="/var/lib/virtdeck/k8s"
