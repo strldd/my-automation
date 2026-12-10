@@ -15,6 +15,8 @@ A lightweight, modern web UI for managing KVM/libvirt virtual machines on Linux,
 | **Artix** | OpenRC, runit, s6, dinit |
 | **Devuan** | OpenRC |
 
+It also builds **complete Kubernetes clusters** on the same host: pick a size in the UI and VirtDeck runs OpenTofu and kubeadm for you (see [Kubernetes](#kubernetes)).
+
 Flask + libvirt-python on the backend; a dependency-free single-page app on the frontend; a vendored noVNC for the in-browser console. No Node, no build step, no CDN — it works on air-gapped hosts.
 
 ## Screenshots
@@ -25,6 +27,7 @@ Flask + libvirt-python on the backend; a dependency-free single-page app on the 
 | <img src="docs/screenshots/console.png" alt="In-browser VNC console"><br>**Console.** noVNC over an authenticated, TLS-secured WebSocket | <img src="docs/screenshots/new-vm.png" alt="New machine wizard"><br>**New machine.** ISO location picker, presets, BIOS/UEFI |
 | <img src="docs/screenshots/storage.png" alt="Storage and ISO library"><br>**Storage.** ISO library across folders, pools, volumes | <img src="docs/screenshots/snapshots.png" alt="Snapshots"><br>**Snapshots.** Take, revert, delete |
 | <img src="docs/screenshots/host-network.png" alt="Host network page"><br>**Host network.** Bridges, bonds, VLANs with auto-rollback | <img src="docs/screenshots/bond-lacp.png" alt="LACP bond editor"><br>**LACP bond.** 802.3ad with rate and hash policy |
+| <img src="docs/screenshots/k8s-cluster.png" alt="Kubernetes cluster page"><br>**Kubernetes cluster.** Nodes, bootstrap progress, OpenTofu log, kubeconfig | <img src="docs/screenshots/k8s-new.png" alt="New Kubernetes cluster form"><br>**New cluster.** Version, HA control planes, workers, network, CNI |
 | <img src="docs/screenshots/machines-light.png" alt="Light theme"><br>**Light theme** | |
 
 <sub>Screenshots are from a demo host running VirtDeck 1.6.0 with QEMU 8.2 / libvirt 10.</sub>
@@ -40,6 +43,7 @@ Flask + libvirt-python on the backend; a dependency-free single-page app on the 
 - **Snapshots** — take, revert, delete
 - **Flexible ISO ejecting** — one-click **Eject** on every CD drive, with *now and after restart*, *now only* or *after restart only*, **Force** for guests that locked the drive, **Eject all** per machine, **eject one ISO from every machine** that has it, and an optional one-shot **auto-eject when the installer reboots**
 - **USB sharing** — pass host USB devices through to machines: hot-plug into a running guest, save the assignment so it comes back after a restart, see which machine holds each device, and take a device over from another running machine
+- **Web terminal**: a login prompt on the host in the browser (xterm.js), like Cockpit's Terminal but without SSH. Sign in with a system account.
 - **Kubernetes clusters** — complete kubeadm clusters (1 or 3 control planes, any number of workers, Calico/Flannel) built with OpenTofu on libvirt; kubeconfig download, scaling, live progress
 - **Network interfaces per machine** — add, edit or remove NICs after creation: virtual network, host bridge or direct macvtap (bridge/vepa/private/passthrough), model, MAC, virtio multiqueue and link up/down ("unplug the cable"). Applies *now and after restarts*, *now only* or *after the next restart only*.
 - **Settings** — change vCPU/RAM, swap or eject CD media, and edit the raw domain XML
@@ -191,37 +195,172 @@ Forcing also clears libvirt's stale "reboot pending" flag. Without that, a guest
 
 **Storage → Add ISO folder** (or *Add ISO folder…* inside the New-machine wizard) registers any host folder as an autostarted libvirt `dir` pool. Nothing is copied, and removing a folder from the library never deletes files. VirtDeck lists ISOs from libvirt *and* by scanning the folder directly. So images you `scp` in appear immediately, and a pool refresh error (e.g. an unreadable file on an NFS share) is shown instead of silently hiding new images. Detection uses the file's actual format, so hybrid ISOs named `.img` count too. In the wizard you can also choose **Enter a path on the host…** for a one-off ISO anywhere on the server.
 
-## Kubernetes
+## Terminal
 
-**Kubernetes** in the sidebar builds complete kubeadm clusters on this host with OpenTofu and the
-[dmacvicar/libvirt](https://github.com/dmacvicar/terraform-provider-libvirt) provider (0.9.x).
+**Terminal** in the sidebar opens a login prompt on the VirtDeck host, in the browser. It was inspired by
+[Cockpit](https://github.com/cockpit-project/cockpit)'s Terminal page and also uses [xterm.js](https://xtermjs.org). It does **not** use SSH: no sshd is needed, and nothing connects to port 22.
 
-**Setup:** re-run the installer with `sudo ./install.sh --with-k8s`. It installs OpenTofu (the distro package on Alpine, Arch and Void; elsewhere the official release, checksum-verified, into `/usr/local/bin`) and `ssh-keygen`. Your settings are kept. The host needs internet access: OpenTofu downloads the provider, and the nodes install packages and pull container images.
+**Using it:** sign in at the `login:` prompt with a **system account** on the host, the same as at the physical console. Your VirtDeck password doesn't work there.
 
-**New cluster** asks for:
-- name and Kubernetes version (1.35, 1.36 or 1.37);
-- 1 control plane, or 3 for HA (a floating API address through kube-vip);
-- the number of workers and the size of each machine;
-- the network: a new NAT network (VirtDeck suggests a free /24) or an existing host bridge with static addresses on your LAN;
-- the network plugin: Calico or Flannel;
-- an optional default storage class (local-path), the storage pool and SSH keys.
+**Toolbar:**
+- **A− / A+**: text size (remembered in your browser).
+- **Black / Dark / Light / White**: colour themes (remembered).
+- **Reset**: clears a garbled screen.
+- **Disconnect / Reconnect**: disconnecting ends the session.
+- The shell's window title appears next to the connection status.
 
-**What happens:**
-1. VirtDeck creates the cluster's CA, an admin client certificate, a join token and a certificate key.
-2. It writes an OpenTofu project to `/var/lib/virtdeck/k8s/<name>/` and runs `tofu apply`. This creates the network, a base volume from the Ubuntu 24.04 cloud image (downloaded once and cached), one disk and cloud-init per node, and the machines.
-3. On first boot each node installs containerd and kubeadm from pkgs.k8s.io. The first control plane runs `kubeadm init` and installs the network plugin; the others join as soon as the API answers.
-4. Nodes report progress back to VirtDeck, shown per node with the OpenTofu log. If a node fails, its last log lines appear on the page.
+**Keyboard and session:**
+- Copy with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> after selecting text; paste with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>. Plain <kbd>Ctrl</kbd>+<kbd>C</kbd> goes to the shell as an interrupt.
+- The session keeps running while you use other pages; a dot on **Terminal** in the sidebar shows it's open. It ends when you type `exit`, click Disconnect, or close the browser tab.
+- The terminal size follows the browser window (`stty size`, `htop`, `vim` all resize).
 
-**Afterwards:**
-- Download the **kubeconfig** (`kubectl --kubeconfig <name>.kubeconfig get nodes`), the generated SSH key (user `ubuntu`), or the OpenTofu project.
-- **Workers…** adds or removes workers. Removed nodes are deleted from Kubernetes first, then their machines.
-- **Destroy** runs `tofu destroy` and removes the machines, disks and NAT network.
-- The nodes are ordinary machines in VirtDeck (console, power, settings), named `<name>-cp1`, `<name>-w1`… Change their disks and networks through the Kubernetes page, not by hand, or OpenTofu's state goes stale.
+**How it works:**
+1. The browser opens a WebSocket to `/ws/terminal`. VirtDeck only accepts it from a logged-in VirtDeck session, and only from VirtDeck's own page (the `Origin` header must match), so other websites can't open one.
+2. The web app, which runs unprivileged as `virtdeck`, asks VirtDeck's root helper for a terminal.
+3. The helper creates a pseudo-terminal, starts `login(1)` on it in a new session, as a getty would, and passes the terminal's file descriptor back over its Unix socket. The web app never gets more than that file descriptor.
+4. `login` authenticates through PAM/shadow, sets up the session (utmp, `last`, limits) and starts your login shell.
+5. Bytes flow through the WebSocket as binary frames; window resizes are small JSON text frames.
+
+When the browser goes away, the session is hung up and every process in it is ended. At most 8 terminals can be open at once. The helper logs each session's start and end, with the VirtDeck user and client IP.
+
+**Settings** (`/etc/virtdeck/virtdeck.conf`, then restart VirtDeck):
+
+```ini
+TERMINAL=login   # default: a login prompt
+TERMINAL=off     # remove access; the page shows that it's turned off
+```
 
 **Notes:**
-- Node progress reports need the cluster to reach VirtDeck's port: the NAT gateway, or the host's address on the bridge. With `BIND=127.0.0.1:…` there are no live reports, but readiness still shows from the Kubernetes API.
-- The bootstrap token never expires, so workers can be added at any time. Treat the kubeconfig and the project zip as secrets.
-- Versions pinned in 1.10.0: Calico v3.33.1, Flannel v0.28.11, local-path v0.0.38, kube-vip v1.3.2, OpenTofu 1.13.11.
+- **Root:** depending on the distro, `login` may refuse root on web terminals (pseudo-terminals) through `/etc/securetty` or `pam_securetty`. Alpine's busybox `login`, for example, does this. Log in as a normal user and use `sudo` or `doas`. That's also the safer habit.
+- **Who can use it:** anyone with a VirtDeck login can reach the prompt, but they still need a system account and its password to get a shell. Failed logins are handled by `login` itself (delays, faillock).
+- **Reverse proxies** must pass WebSockets for `/ws/` (the VNC console needs the same) and must keep the `Host` header, or the origin check refuses the connection.
+
+## Kubernetes
+
+![Kubernetes cluster page](docs/screenshots/k8s-cluster.png)
+
+**Kubernetes** in the sidebar builds complete, ready-to-use Kubernetes clusters on this host. VirtDeck generates an
+[OpenTofu](https://opentofu.org) project for the [dmacvicar/libvirt](https://github.com/dmacvicar/terraform-provider-libvirt) provider (0.9.x).
+`tofu apply` creates the network, disks and machines. On first boot each node installs Kubernetes with **kubeadm**.
+No Ansible, no SSH from the host, no extra tools on your workstation: download the kubeconfig and use `kubectl`.
+
+### Requirements
+
+| | |
+|---|---|
+| **OpenTofu** | `sudo ./install.sh --with-k8s` installs it with `ssh-keygen` (see below) |
+| **Internet access** | the host downloads the provider and the Ubuntu image; the nodes download packages and container images |
+| **CPU / memory** | control plane ≥ 2 vCPU and 2 GiB (default 2 vCPU · 4 GiB · 30 GiB); worker ≥ 1 vCPU and 1 GiB (default 2 · 4 GiB · 40 GiB) |
+| **Disk** | ≈ 600 MB for the cached base image plus one copy per cluster; node disks are thin (qcow2 on top of the base image) |
+| **KVM** | the nodes use `host-passthrough` CPUs on q35 |
+
+**Installing OpenTofu:** from the VirtDeck source folder, run
+
+```sh
+sudo ./install.sh --with-k8s
+```
+
+It is safe on an existing install: your config, certificates and port are kept. OpenTofu comes from the distro where there is a package (Alpine, Arch/Artix, Void). Everywhere else it is the official OpenTofu release (1.13.11), checksum-verified and installed as `/usr/local/bin/tofu`. If you already have `tofu` somewhere else, set `TOFU_BIN=/path/to/tofu` in `/etc/virtdeck/virtdeck.conf`.
+
+### Quick start
+
+1. **Kubernetes → New cluster**
+2. Enter a name (e.g. `lab`), keep the defaults, then **Create cluster**
+3. Watch the page: OpenTofu creates the machines (about a minute, plus the first image download), then each node shows its bootstrap step, from *Preparing OS* through *Installing packages*, *kubeadm init* / *Joining* to *Bootstrapped*. Expect about 5–10 minutes in total.
+4. When the state is **Ready**, click **kubeconfig** and run:
+
+```sh
+kubectl --kubeconfig lab.kubeconfig get nodes
+```
+
+### Options
+
+| Option | Choices |
+|---|---|
+| **Kubernetes** | 1.35, 1.36 (default), 1.37: the latest patch release of that line from pkgs.k8s.io |
+| **Control planes** | **1**, or **3 (HA)**: [kube-vip](https://kube-vip.io) gives the API a floating address that moves to a healthy control plane |
+| **Workers** | 0–50. With 0, workloads run on the control plane (its taint is removed) |
+| **Machine sizes** | vCPUs, memory and disk, separately for control planes and workers |
+| **Network** | **New NAT network**: a private subnet, with a free /24 suggested. **Host bridge**: static addresses on your LAN, from a first address you choose |
+| **Network plugin** | **Calico** (network policies) or **Flannel** (simple VXLAN overlay) |
+| **Storage class** | optional [local-path provisioner](https://github.com/rancher/local-path-provisioner), as the default class (volumes live on the node's disk) |
+| **Base image** | Ubuntu 24.04 LTS cloud image, or your own URL or file (must be Ubuntu-compatible: apt, cloud-init, qcow2) |
+| **SSH keys** | your public keys for the `ubuntu` user. VirtDeck also generates a key pair you can download |
+| **Autostart** | start the nodes when the host boots (on by default) |
+
+**Address plan:**
+
+| | NAT network (e.g. `192.168.150.0/24`) | Host bridge (first address e.g. `192.168.1.200`) |
+|---|---|---|
+| Gateway / DNS | `.1` (libvirt) | your gateway and DNS |
+| API address (HA only) | `.5` | `.200` |
+| Control planes | `.11`, `.12`, `.13` | the next addresses: `.201`… |
+| Workers | `.21`, `.22`, … | after the control planes |
+| Left for DHCP | `.100`–`.199` | your DHCP server; keep the range above out of it |
+
+Pods use `10.244.0.0/16` and services `10.96.0.0/12`. VirtDeck rejects a node network that overlaps them or an existing libvirt network.
+
+### Managing a cluster
+
+![Kubernetes clusters list](docs/screenshots/k8s-list.png)
+
+- **kubeconfig**: downloads an admin kubeconfig (client certificate in `system:masters`). **Show kubeconfig** on the Connect card displays it as standard kubeconfig YAML with a **Copy** button, for pasting on a client:
+
+  ```sh
+  mkdir -p ~/.kube && nano ~/.kube/lab.kubeconfig     # paste, save
+  chmod 600 ~/.kube/lab.kubeconfig
+  export KUBECONFIG=~/.kube/lab.kubeconfig
+  kubectl get nodes
+  ```
+
+  To merge it into an existing `~/.kube/config`: `KUBECONFIG=~/.kube/config:~/.kube/lab.kubeconfig kubectl config view --flatten > /tmp/kc && mv /tmp/kc ~/.kube/config`.
+- **Workers…**: change the number of workers. New workers join automatically. When you reduce the number, the highest-numbered workers are deleted from Kubernetes first (their pods move to other nodes), then their machines and disks.
+- **⋯ → Download SSH key**: `ssh -i lab-id_ed25519 ubuntu@192.168.150.11`.
+- **⋯ → Download OpenTofu project**: `main.tf`, `terraform.tfvars.json`, the bootstrap script and the kubeconfig, to inspect or reuse.
+- **⋯ → Retry**: run `tofu apply` again after you've fixed a failure (also after VirtDeck restarted mid-run).
+- **⋯ → Destroy cluster**: `tofu destroy` removes the machines, their disks and the NAT network, then the cluster's keys and state.
+- **⋯ → Forget**: drop VirtDeck's record but leave the machines alone (for a cluster you removed by hand).
+
+The nodes are ordinary machines in VirtDeck, named `lab-cp1`, `lab-w1`… so you can open their console, see their CPU and stop or start them. The console login is user `ubuntu` with the password shown on the cluster page. Change their disks, network or count through the Kubernetes page, not by hand, so OpenTofu's state stays accurate.
+
+### How it works
+
+```
+VirtDeck                                   each node (cloud-init, first boot)
+────────                                   ──────────────────────────────────
+cluster CA + admin cert (openssl)          swap off, br_netfilter, sysctl
+join token, certificate key                containerd (systemd cgroups), kubelet/kubeadm/kubectl
+/var/lib/virtdeck/k8s/<name>/              cp1:    kubeadm init (pre-seeded CA) → CNI → storage class
+  main.tf + terraform.tfvars.json          cp2/3:  wait for the API → kubeadm join --control-plane
+tofu init / tofu apply ───────────────►    worker: wait for the API → kubeadm join
+progress endpoint  ◄─────────────────────  POST phase (token-protected)
+Kubernetes API (mTLS) ───────────────►     /api/v1/nodes → Ready count
+```
+
+- VirtDeck creates the cluster CA itself, so it knows the CA hash for `kubeadm join` and can write the admin kubeconfig without logging in to a node. Every node's cloud-init is complete before any VM boots.
+- Each cluster lives in `/var/lib/virtdeck/k8s/<name>/` (mode 700): `cluster.json`, `main.tf`, `terraform.tfvars.json`, `terraform.tfstate`, `pki/`, `ssh/` and `tofu.log`. The base image is cached in `/var/lib/virtdeck/k8s/.images/`, providers in `.plugin-cache/`.
+- Pinned in this version: Calico v3.33.1, Flannel v0.28.11, local-path-provisioner v0.0.38, kube-vip v1.3.2, libvirt provider ~> 0.9.9.
+
+### Reaching the cluster
+
+- **NAT network:** the API and nodes are reachable from the VirtDeck host. From another computer, either create the cluster on a **host bridge**, or add a route on that computer to the NAT subnet via the host and allow forwarding. A simpler option is to copy the kubeconfig to the host and run `kubectl` there.
+- **Host bridge:** nodes and the API address are on your LAN, so use the kubeconfig from anywhere on it.
+- **Services:** expose them with a NodePort (`http://<node-ip>:3xxxx`). For `LoadBalancer` Services, install MetalLB or kube-vip's service mode yourself.
+
+### Troubleshooting
+
+- **The page says "OpenTofu is not installed"**: run `sudo ./install.sh --with-k8s`, or set `TOFU_BIN`.
+- **`tofu init` fails**: the host can't reach `registry.opentofu.org` / `github.com`. Fix network or proxy access (OpenTofu honours `HTTPS_PROXY` in the service environment), then **Retry**.
+- **`tofu apply` fails**: the log card shows OpenTofu's error. Common causes are a full storage pool, a subnet already used by another libvirt network, or a name clash with an existing machine. Fix it and **Retry**.
+- **A node shows *Failed***: click **why?** to see the last lines of its bootstrap log. The full log is `/var/log/virtdeck-k8s.log` on the node (open its console, log in as `ubuntu`). Usually the node can't reach the internet: check the NAT network, or the bridge's gateway and DNS. If it failed before kubeadm ran (for example a download), fix the cause and run `sudo /etc/virtdeck-k8s/bootstrap.sh` on the node again. Otherwise destroy and recreate the cluster.
+- **Nodes stay at *Installing* with no progress**: progress reports need the nodes to reach VirtDeck on the NAT gateway or on the host's bridge address. With `BIND=127.0.0.1:…`, or a host firewall that blocks the nodes, there are no live steps. *Ready* still appears once the Kubernetes API answers.
+- **cloud-init itself**: on the node, `cloud-init status --long` and `/var/log/cloud-init-output.log`.
+
+### Security notes
+
+- The kubeconfig is cluster-admin, and the OpenTofu project zip contains the CA key, the join token and the node password. Treat both as secrets.
+- The bootstrap token has no expiry, so workers can be added at any time. Delete it with `kubeadm token delete` on a control plane if you don't need that; adding workers then needs a new token.
+- The progress endpoint `/api/k8s/report/<name>` takes no login. Each cluster has its own random token, and the endpoint only records progress text.
 
 ## Network interfaces
 
@@ -317,8 +456,11 @@ virtdeck/
   hostnet.py    host network model: live state, validation, ip-command planner, export
   common.py     VirtError (with a machine-readable code) and live/saved scope handling
   usb.py        host USB enumeration, hot-attach/detach, conflict detection
+  k8s.py        Kubernetes clusters: PKI, address plan, cloud-init, OpenTofu runner, API status
+  k8s/          main.tf (OpenTofu, libvirt provider 0.9) and bootstrap.sh (node setup via kubeadm)
+  nics.py       NIC editing on existing machines, host NIC statistics
   power.py      graceful reboot/shutdown chain, libvirt event tracking, per-VM power settings
-  netd.py       root network helper: apply / confirm / auto-rollback, boot apply
+  netd.py       root helper: network apply / confirm / auto-rollback, boot apply, web-terminal logins
   tls.py        self-signed certificate generation/renewal (python -m virtdeck.tls)
   passwd.py     virtdeck-passwd
   __init__.py   __version__ — the single source of the version number
@@ -326,7 +468,7 @@ virtdeck/
   static/       app.js, style.css, vendored noVNC 1.5 (MPL-2.0)
 tests/          offline unit/API tests with a fake libvirt (python -m unittest discover -s tests)
 init/           systemd units + polkit rule, openrc, runit, s6, dinit service files (+ virtdeck-net boot hooks)
-install.sh      installer for Alpine / Void / Artix
+install.sh      installer (all supported distros; --with-k8s adds OpenTofu)
 uninstall.sh
 ```
 

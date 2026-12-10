@@ -8,6 +8,10 @@ JSON protocol from the web app:
   {"op": "apply",   "config": {...}, "timeout": 90}
   {"op": "confirm"}                        -> make the pending config permanent
   {"op": "rollback"}                       -> revert the pending change now
+  {"op": "terminal", "rows": 24, "cols": 80, "remote": "ip", "who": "admin"}
+                                           -> runs login(1) on a new pty; the reply carries
+                                              the pty master fd (SCM_RIGHTS) and the pid
+  {"op": "terminal-close", "pid": 1234}    -> hang up a terminal session this helper started
 
 Applied changes are reverted automatically unless confirmed before the timeout, so a
 bad bridge/bond setup can't lock you out. Also used at boot:
@@ -17,9 +21,12 @@ bad bridge/bond setup can't lock you out. Also used at boot:
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import grp
+import ipaddress
 import json
 import os
+import pty
 import pwd
 import re
 import shutil
@@ -28,6 +35,7 @@ import socket
 import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 
@@ -393,6 +401,7 @@ def restore_snapshot(snap: dict, touched: set[str]) -> None:
 class NetD:
     def __init__(self):
         self.lock = threading.RLock()
+        self.terminals = Terminals()
         self.pending: dict | None = None
         self.timer: threading.Timer | None = None
         self.last_error: str | None = None
@@ -535,6 +544,9 @@ class NetD:
         if op == "rollback":
             self.rollback()
             return {"ok": True}
+        if op == "terminal-close":
+            self.terminals.close(int(req.get("pid", 0)))
+            return {"ok": True}
         raise NetError(f"unknown op {op!r}")
 
     def serve(self, allowed_uids: set[int], gid: int | None) -> None:
@@ -558,6 +570,20 @@ class NetD:
             conn, _ = srv.accept()
             threading.Thread(target=self._conn, args=(conn, allowed_uids), daemon=True).start()
 
+    def _terminal(self, conn: socket.socket, req: dict) -> None:
+        try:
+            pid, master = self.terminals.open(req.get("rows", 24), req.get("cols", 80),
+                                              str(req.get("remote", "")), str(req.get("who", ""))[:64])
+        except (NetError, OSError, ValueError, TypeError) as e:
+            conn.sendall(json.dumps({"error": str(e)}).encode() + b"\n")
+            return
+        try:
+            socket.send_fds(conn, [json.dumps({"result": {"pid": pid}}).encode() + b"\n"], [master])
+        except OSError:
+            self.terminals.close(pid)
+        finally:
+            os.close(master)  # the web app holds the only copy now
+
     def _conn(self, conn: socket.socket, allowed: set[int]) -> None:
         with conn:
             try:
@@ -574,6 +600,9 @@ class NetD:
                         break
                     buf += chunk
                 req = json.loads(buf or b"{}")
+                if req.get("op") == "terminal":
+                    self._terminal(conn, req)
+                    return
                 try:
                     res = {"result": self.handle(req)}
                 except (NetError, ValueError, TypeError, KeyError) as e:
@@ -583,7 +612,137 @@ class NetD:
                 log(f"connection error: {e}")
 
 
+# ------------------------------------------------------------- web terminal
+TERM_MAX = 8
+LOGIN_PATHS = ("/bin/login", "/usr/bin/login", "/sbin/login", "/usr/sbin/login")
+
+
+def login_binary() -> str | None:
+    return next((p for p in LOGIN_PATHS if os.access(p, os.X_OK)), None)
+
+
+def _set_winsize(fd: int, rows: int, cols: int) -> None:
+    rows = max(2, min(int(rows or 24), 500))
+    cols = max(10, min(int(cols or 80), 1000))
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def _session_pids(sid: int) -> list[int]:
+    out = []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+                if int(fields[3]) == sid:  # field 6 (session), after pid and (comm)
+                    out.append(int(d))
+            except (OSError, IndexError, ValueError):
+                pass
+    return out
+
+
+class Terminals:
+    """login(1) sessions on ptys, like a getty: the user authenticates with a system
+    account (PAM/shadow), so nothing runs as root unless someone logs in as root."""
+
+    def __init__(self):
+        self.procs: dict[int, dict] = {}
+        self.lock = threading.Lock()
+
+    def open(self, rows: int, cols: int, remote: str, who: str) -> tuple[int, int]:
+        login = login_binary()
+        if not login:
+            raise NetError("login(1) not found on this host")
+        with self.lock:
+            if len(self.procs) >= TERM_MAX:
+                raise NetError(f"Too many terminals open (max {TERM_MAX})")
+        argv = [login]
+        try:
+            argv += ["-h", str(ipaddress.ip_address(remote))]
+        except ValueError:
+            pass
+        env = {"TERM": "xterm-256color", "LANG": os.environ.get("LANG", "C.UTF-8"),
+               "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+        # No fork() in this multi-threaded process: subprocess spawns from C (fork-safe), and a
+        # fresh, single-threaded interpreter makes the pty its controlling terminal in a new
+        # session before it becomes login(1) — what getty or pty.fork() would do.
+        master, slave = pty.openpty()
+        boot = ("import fcntl, os, sys, termios\n"
+                "os.setsid()\n"
+                "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+                "os.execve(sys.argv[1], sys.argv[1:], os.environ)\n")
+        try:
+            proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", boot, *argv], stdin=slave, stdout=slave,
+                                    stderr=slave, env=env, close_fds=True, cwd="/")
+        except OSError:
+            os.close(master)
+            raise
+        finally:
+            os.close(slave)
+        pid = proc.pid
+        _set_winsize(master, rows, cols)
+        with self.lock:
+            self.procs[pid] = {"who": who, "remote": remote, "started": time.time()}
+        log(f"terminal: login started (pid {pid}) for VirtDeck user {who!r} from {remote}")
+        threading.Thread(target=self._reap, args=(pid, proc), daemon=True, name=f"term-{pid}").start()
+        return pid, master
+
+    def _reap(self, pid: int, proc: subprocess.Popen) -> None:
+        proc.wait()
+        with self.lock:
+            info = self.procs.pop(pid, None)
+        if info:
+            # anything left in the session (background jobs) goes with it
+            for p in _session_pids(pid):
+                try:
+                    os.kill(p, signal.SIGHUP)
+                except OSError:
+                    pass
+            log(f"terminal: session {pid} ended after {int(time.time() - info['started'])}s")
+
+    def close(self, pid: int) -> None:
+        with self.lock:
+            if pid not in self.procs:
+                return
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            for p in _session_pids(pid) or [pid]:
+                try:
+                    os.kill(p, sig)
+                except OSError:
+                    pass
+            for _ in range(20):
+                time.sleep(0.1)
+                if pid not in self.procs:
+                    return
+        for p in _session_pids(pid) or [pid]:
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+
+
 # ---------------------------------------------------------------- client
+def open_terminal(rows: int, cols: int, remote: str, who: str) -> tuple[int, int]:
+    """Ask the helper for a login session; returns (pid, pty master fd)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(15)
+    try:
+        s.connect(SOCK)
+    except OSError as e:
+        raise NetError("the VirtDeck helper is not running (start VirtDeck through its service)") from e
+    with s:
+        s.sendall(json.dumps({"op": "terminal", "rows": rows, "cols": cols, "remote": remote, "who": who}).encode() + b"\n")
+        msg, fds, _flags, _addr = socket.recv_fds(s, 65536, 1)
+    res = json.loads(msg or b"{}")
+    if "error" in res:
+        for fd in fds:
+            os.close(fd)
+        raise NetError(res["error"])
+    if not fds:
+        raise NetError("the helper sent no terminal")
+    return res["result"]["pid"], fds[0]
+
+
 def call(req: dict, timeout: float = 120) -> dict:
     """Used by the (unprivileged) web app."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

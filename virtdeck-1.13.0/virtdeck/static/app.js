@@ -20,6 +20,7 @@ const P = {
   camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
   screen: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M7 21h10"/>',
   code: '<path d="M8 8l-5 4 5 4M16 8l5 4-5 4M14 5l-4 14"/>',
+  terminal: '<rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M6.5 9l3 3-3 3M12 15h5"/>',
   cog: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
   upload: '<path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 20h16"/>',
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
@@ -171,6 +172,7 @@ const routes = {
   usb: { title: 'USB devices', icon: 'usb', render: viewUsb },
   hostnet: { title: 'Host network', icon: 'port', render: viewHostNet },
   k8s: { title: 'Kubernetes', icon: 'cluster', render: viewK8s },
+  terminal: { title: 'Terminal', icon: 'terminal', render: viewTerminal },
   jobs: { title: 'Downloads', icon: 'jobs', render: viewJobs },
 };
 
@@ -183,6 +185,7 @@ function renderNav() {
     usb: S.usbCount || '',
     jobs: S.jobs.filter((j) => j.status === 'running').length || '',
     k8s: S.k8sCount || '',
+    terminal: S.term?.state === 'open' ? '●' : '',
   };
   $('#nav').innerHTML = Object.entries(routes).map(([k, r]) =>
     `<a href="#/${k}" class="${name === k ? 'active' : ''}">${icon(r.icon, 17)}<span>${r.title}</span><span class="count">${counts[k] ?? ''}</span></a>`).join('');
@@ -1399,6 +1402,159 @@ function drawUsb() {
 }
 
 /* -------------------------------------------------------------- networks */
+/* --------------------------------------------------------------- terminal */
+// A login prompt on this host in the browser (xterm.js), inspired by Cockpit's Terminal.
+// No SSH: VirtDeck's root helper runs login(1) on a pty and the page talks to it over a
+// WebSocket — binary frames are terminal bytes, text frames are JSON control messages.
+const TERM_THEMES = {
+  black: { label: 'Black', theme: { background: '#000000', foreground: '#f2f2f2', cursor: '#f2f2f2', selectionBackground: '#4a5a8a' } },
+  dark: { label: 'Dark', theme: { background: '#151822', foreground: '#d8dce8', cursor: '#9aa8ff', selectionBackground: '#3a4470',
+    black: '#20232e', red: '#ef6b73', green: '#5fd38d', yellow: '#e8c26a', blue: '#7b9cff', magenta: '#c792ea', cyan: '#5ccfe6', white: '#d8dce8',
+    brightBlack: '#5c6377', brightRed: '#ff8a91', brightGreen: '#7ee6a6', brightYellow: '#f5d58a', brightBlue: '#9db6ff', brightMagenta: '#ddb1f5', brightCyan: '#86e1f0', brightWhite: '#ffffff' } },
+  light: { label: 'Light', theme: { background: '#f4f5f8', foreground: '#1f2330', cursor: '#4656d6', selectionBackground: '#c5cdf5',
+    black: '#1f2330', red: '#c4313b', green: '#1d8a4c', yellow: '#946b00', blue: '#3346c4', magenta: '#8a3fb5', cyan: '#0a7f8f', white: '#d0d3dc',
+    brightBlack: '#5c6377', brightRed: '#e0434e', brightGreen: '#23a35a', brightYellow: '#b08300', brightBlue: '#4656d6', brightMagenta: '#a24fd0', brightCyan: '#0f97aa', brightWhite: '#ffffff' } },
+  white: { label: 'White', theme: { background: '#ffffff', foreground: '#000000', cursor: '#000000', selectionBackground: '#b4c8ff' } },
+};
+const termPref = (k, d) => { try { return localStorage.getItem(`vd-term-${k}`) ?? d; } catch { return d; } };
+const termSave = (k, v) => { try { localStorage.setItem(`vd-term-${k}`, v); } catch { /* */ } };
+
+function loadAsset(tag, attrs) {
+  return new Promise((ok, bad) => {
+    const sel = tag === 'script' ? `script[src="${attrs.src}"]` : `link[href="${attrs.href}"]`;
+    if (document.querySelector(sel)) return ok();
+    const el = Object.assign(document.createElement(tag), attrs);
+    el.onload = ok; el.onerror = () => bad(new Error(`Could not load ${attrs.src || attrs.href}`));
+    document.head.appendChild(el);
+  });
+}
+async function loadXterm() {
+  const v = `?v=${VERSION}`;
+  await loadAsset('link', { rel: 'stylesheet', href: `/static/vendor/xterm/xterm.css${v}` });
+  await loadAsset('script', { src: `/static/vendor/xterm/xterm.js${v}` });
+  await loadAsset('script', { src: `/static/vendor/xterm/addon-fit.js${v}` });
+}
+
+async function viewTerminal(first) {
+  if (!first) { termStatus(); return; }
+  if (!S.host) loadHost().catch(() => {});
+  const info = await GET('/api/terminal');
+  $('#view').innerHTML = `<div class="page-head"><div><h1>Terminal</h1>
+      <div class="sub">A login on this host, in the browser — sign in with a system account (no SSH)</div></div></div>
+    ${!info.enabled ? `<div class="callout warn">${icon('warn', 18)}<div><b>The terminal is turned off.</b> Set <span class="mono">TERMINAL=login</span> in <span class="mono">/etc/virtdeck/virtdeck.conf</span> and restart VirtDeck.</div></div>`
+      : !info.login ? `<div class="callout bad">${icon('warn', 18)}<div><b>login(1) was not found</b> on this host (looked in /bin, /usr/bin, /sbin, /usr/sbin).</div></div>` : `
+    <div class="card term-card"><div class="term-bar">
+      <span class="dot" id="term-dot"></span><span id="term-state" class="term-state"></span>
+      <code class="term-title" id="term-title"></code><div class="spacer"></div>
+      <div class="term-tools">
+        <button class="btn sm icon ghost" data-tfont="-1" title="Smaller text">A−</button>
+        <span class="faint mono" id="term-size"></span>
+        <button class="btn sm icon ghost" data-tfont="1" title="Larger text">A+</button>
+        <select class="input sm" id="term-theme" title="Appearance">${Object.entries(TERM_THEMES).map(([k, t]) => `<option value="${k}">${t.label}</option>`).join('')}</select>
+        <button class="btn sm" id="term-reset" title="Clear the screen and reset the terminal">Reset</button>
+        <button class="btn sm" id="term-conn"></button>
+      </div></div>
+      <div class="term-host" id="term-host"></div>
+      <div class="term-foot faint">Copy: select, then <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> · Paste: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> · The session keeps running while you use other pages.</div>
+    </div>`}`;
+  if (!info.enabled || !info.login) return;
+  await loadXterm();
+  if (!S.term) termCreate();
+  const t = S.term;
+  $('#term-host').appendChild(t.el);
+  $('#term-theme').value = t.themeName;
+  $('#term-theme').onchange = (e) => { t.themeName = e.target.value; t.term.options.theme = TERM_THEMES[t.themeName].theme; termSave('theme', t.themeName); termPaint(); };
+  $$('[data-tfont]').forEach((b) => (b.onclick = () => {
+    const size = Math.max(9, Math.min(28, t.term.options.fontSize + +b.dataset.tfont));
+    t.term.options.fontSize = size; termSave('font', size); termFit(); termStatus();
+  }));
+  $('#term-reset').onclick = () => { t.term.reset(); t.term.focus(); };
+  $('#term-conn').onclick = () => (t.state === 'open' || t.state === 'connecting' ? termDisconnect() : termConnect());
+  t.ro?.disconnect();
+  t.ro = new ResizeObserver(() => termFit());
+  t.ro.observe($('#term-host'));
+  termPaint();
+  requestAnimationFrame(() => { termFit(); if (t.state === 'idle' || t.state === 'closed' && !t.everOpened) termConnect(); t.term.focus(); });
+  termStatus();
+}
+
+function termCreate() {
+  const el = document.createElement('div');
+  el.className = 'term-el';
+  const themeName = TERM_THEMES[termPref('theme', 'dark')] ? termPref('theme', 'dark') : 'dark';
+  const term = new window.Terminal({
+    fontFamily: 'ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace',
+    fontSize: +termPref('font', 14) || 14, cursorBlink: true, scrollback: 5000, allowProposedApi: false,
+    theme: TERM_THEMES[themeName].theme,
+  });
+  const fit = new window.FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(el);
+  el._vdterm = term; // lets tests read the screen
+  S.term = { term, fit, el, themeName, ws: null, state: 'idle', title: '', everOpened: false };
+  const enc = new TextEncoder();
+  term.onData((d) => { const ws = S.term.ws; if (ws && ws.readyState === 1) ws.send(enc.encode(d)); });
+  term.onBinary((d) => { const ws = S.term.ws; if (ws && ws.readyState === 1) ws.send(Uint8Array.from(d, (c) => c.charCodeAt(0))); });
+  term.onResize(({ cols, rows }) => { const ws = S.term.ws; if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'resize', cols, rows })); });
+  term.onTitleChange((title) => { S.term.title = title; termStatus(); });
+  term.attachCustomKeyEventHandler((e) => {
+    if (e.type !== 'keydown' || !e.ctrlKey || !e.shiftKey) return true;
+    if (e.code === 'KeyC') { const sel = term.getSelection(); if (sel) copyText(sel).then((ok) => ok && toast('Copied', 'ok')); return false; }
+    if (e.code === 'KeyV') { navigator.clipboard?.readText().then((txt) => txt && term.paste(txt)).catch(() => toast('Paste with your browser menu or middle-click', '')); return false; }
+    return true;
+  });
+}
+
+function termPaint() {
+  const t = S.term; if (!t) return;
+  const bg = TERM_THEMES[t.themeName].theme.background;
+  const host = $('#term-host');
+  if (host) host.style.background = bg;
+  t.el.style.setProperty('--term-bg', bg);
+}
+
+function termFit() {
+  const t = S.term;
+  if (!t || !t.el.isConnected) return;
+  try { t.fit.fit(); } catch { /* hidden */ }
+  const sz = $('#term-size'); if (sz) sz.textContent = `${t.term.options.fontSize}px · ${t.term.cols}×${t.term.rows}`;
+}
+
+function termConnect() {
+  const t = S.term;
+  if (!t || t.state === 'open' || t.state === 'connecting') return;
+  termFit();
+  t.term.reset();
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/terminal?cols=${t.term.cols}&rows=${t.term.rows}`);
+  ws.binaryType = 'arraybuffer';
+  t.ws = ws; t.state = 'connecting'; t.error = '';
+  ws.onopen = () => { if (t.ws !== ws) return; t.state = 'open'; t.everOpened = true; termStatus(); renderNav(); t.term.focus(); };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data !== 'string') { t.term.write(new Uint8Array(ev.data)); return; }
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.type === 'exit') t.term.write('\r\n\x1b[2m[session ended]\x1b[0m\r\n');
+    if (m.type === 'error') { t.error = m.message; t.term.write(`\r\n\x1b[31m${m.message}\x1b[0m\r\n`); }
+  };
+  ws.onclose = () => { if (t.ws !== ws) return; t.state = 'closed'; t.ws = null; t.title = ''; termStatus(); renderNav(); };
+  termStatus();
+}
+
+function termDisconnect() {
+  const t = S.term; if (!t?.ws) return;
+  try { t.ws.close(); } catch { /* */ }
+}
+
+function termStatus() {
+  const t = S.term; if (!t || !$('#term-state')) return;
+  const st = { idle: ['', 'Not connected'], connecting: ['paused', 'Connecting…'], open: ['running', 'Connected'], closed: ['crashed', 'Disconnected'] }[t.state];
+  $('#term-dot').className = `dot ${st[0]}`;
+  $('#term-state').textContent = t.error && t.state === 'closed' ? `Disconnected — ${t.error}` : st[1];
+  $('#term-title').textContent = t.title || '';
+  const b = $('#term-conn');
+  b.textContent = t.state === 'open' || t.state === 'connecting' ? 'Disconnect' : 'Reconnect';
+  b.classList.toggle('primary', t.state === 'closed' || t.state === 'idle');
+}
+
 /* ------------------------------------------------------------ kubernetes */
 const K8S_STATE = {
   creating: ['Creating', 'accent', 'OpenTofu is creating the network, disks and machines'],
@@ -1566,12 +1722,14 @@ async function viewK8sCluster(name, first) {
     <dt>Sizes</dt><dd>control plane ${c.sizes.controlplane.vcpus} vCPU · ${c.sizes.controlplane.memory_mib} MiB · ${c.sizes.controlplane.disk_gib} GiB${c.workers ? `<br>worker ${c.sizes.worker.vcpus} vCPU · ${c.sizes.worker.memory_mib} MiB · ${c.sizes.worker.disk_gib} GiB` : ''}</dd>
     <dt>Storage class</dt><dd>${c.local_path ? 'local-path (default)' : 'none'}</dd>`;
   const first_ip = c.nodes[0]?.ip || c.endpoint;
-  $('#k8s-connect').innerHTML = `<p class="faint" style="margin-top:0">Download the kubeconfig, then:</p>
+  $('#k8s-connect').innerHTML = `<p class="faint" style="margin-top:0">Copy or download the kubeconfig to your computer, then:</p>
     <pre class="code">kubectl --kubeconfig ${esc(name)}.kubeconfig get nodes</pre>
+    <button class="btn sm" data-kc-show>${icon('file', 13)} Show kubeconfig</button>
     <p class="faint">Nodes: user <span class="mono">ubuntu</span>${c.ssh_key ? ` — <span class="mono">ssh -i ${esc(name)}-id_ed25519 ubuntu@${esc(first_ip)}</span>` : ''}.
       Console password <span class="mono pw" data-pw>••••••••</span> <button class="btn sm ghost" data-pw-show>show</button></p>
     ${net.mode === 'nat' ? '<p class="faint" style="margin-bottom:0">The NAT network is reachable from this host. From other computers, use a host bridge network instead, or route to it.</p>' : ''}`;
   $('[data-pw-show]').onclick = (e) => { $('[data-pw]').textContent = c.password; e.target.remove(); };
+  $('[data-kc-show]').onclick = () => k8sShowKubeconfig(name);
   const phaseHtml = (n) => {
     if (!n.phase) return '<span class="faint">—</span>';
     const p = n.phase;
@@ -1602,6 +1760,49 @@ async function viewK8sCluster(name, first) {
     S.k8sLog.offset = lg.offset;
     if ($('#k8s-follow').checked) box.scrollTop = box.scrollHeight;
   } catch { /* log is optional */ }
+}
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* insecure context or denied */ }
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.cssText = 'position:fixed;opacity:0';
+  document.body.appendChild(ta); ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { /* */ }
+  ta.remove();
+  return ok;
+}
+
+async function k8sShowKubeconfig(name) {
+  let text;
+  try {
+    const r = await fetch(`/api/k8s/clusters/${enc(name)}/kubeconfig`, { credentials: 'same-origin' });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    text = await r.text();
+  } catch (e) { return toast(e.message, 'bad'); }
+  modal({
+    title: `kubeconfig · ${name}`, submit: null, cancel: 'Close', wide: true,
+    body: `<p class="faint" style="margin-top:0">Cluster-admin access: keep it private. On the client, save it as <span class="mono">~/.kube/config</span>
+        (or any file and point <span class="mono">KUBECONFIG</span> at it).</p>
+      <div class="kc-actions"><button type="button" class="btn primary sm" data-kc-copy>${icon('file', 13)} Copy</button>
+        <a class="btn sm" href="/api/k8s/clusters/${enc(name)}/kubeconfig" download>Download ${esc(name)}.kubeconfig</a></div>
+      <textarea class="input mono kc-text" readonly rows="14" spellcheck="false">${esc(text)}</textarea>
+      <div class="sub-label">On the client (Linux / macOS)</div>
+      <pre class="code">mkdir -p ~/.kube && nano ~/.kube/${esc(name)}.kubeconfig     # paste, save
+chmod 600 ~/.kube/${esc(name)}.kubeconfig
+export KUBECONFIG=~/.kube/${esc(name)}.kubeconfig
+kubectl get nodes</pre>`,
+    onMount: (f) => {
+      const ta = $('.kc-text', f);
+      ta.onfocus = () => ta.select();
+      const btn = $('[data-kc-copy]', f);
+      btn.onclick = async () => {
+        const ok = await copyText(text);
+        if (ok) { btn.textContent = 'Copied ✓'; toast('kubeconfig copied to the clipboard', 'ok'); }
+        else { ta.focus(); ta.select(); toast('Press Ctrl+C to copy the selected text', ''); }
+      };
+    },
+  });
 }
 
 async function k8sScale(c) {

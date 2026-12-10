@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import functools
 import hmac
+import json
+import os
 import secrets
+import select
 import socket
 import threading
 import time
@@ -512,6 +515,94 @@ def create_app() -> Flask:
                     if l["kind"] == "bridge" and not l["protected"]]
         except NetError:
             return []
+
+    # ------------------------------------------------------------- terminal
+    # A console login on the host, in the browser (like Cockpit's Terminal, without SSH).
+    # The root helper runs login(1) on a fresh pty and passes us the pty master; the user
+    # signs in with a system account, so the web app itself never gains privileges.
+    def terminal_enabled() -> bool:
+        return (cfg.get("TERMINAL") or "login").strip().lower() not in ("off", "no", "false", "0")
+
+    def same_origin() -> bool:
+        """Browsers send Origin on WebSocket handshakes; refuse other sites (CSWSH)."""
+        from urllib.parse import urlparse
+        o = request.headers.get("Origin")
+        return bool(o) and urlparse(o).netloc == request.host
+
+    @app.get("/api/terminal")
+    @api
+    def terminal_info():
+        return {"enabled": terminal_enabled(), "login": netd.login_binary() is not None}
+
+    @sock.route("/ws/terminal")
+    def terminal(ws):
+        if not session.get("user"):
+            ws.close(reason=1008, message="Not authenticated")
+            return
+        if not same_origin():
+            ws.close(reason=1008, message="Cross-origin request refused")
+            return
+        if not terminal_enabled():
+            ws.close(reason=1008, message="The terminal is turned off (TERMINAL=off)")
+            return
+        try:
+            rows, cols = int(request.args.get("rows", 24)), int(request.args.get("cols", 80))
+            pid, fd = netd.open_terminal(rows, cols, request.remote_addr or "", session["user"])
+        except (NetError, OSError, ValueError) as e:
+            ws.send(json.dumps({"type": "error", "message": str(e)}))
+            ws.close(reason=1011, message=str(e)[:120])
+            return
+        stop = threading.Event()
+
+        def pump_pty_to_ws():
+            try:
+                while not stop.is_set():
+                    r, _, _ = select.select([fd], [], [], 0.5)
+                    if not r:
+                        continue
+                    try:
+                        data = os.read(fd, 65536)
+                    except OSError:  # EIO: the session ended
+                        break
+                    if not data:
+                        break
+                    ws.send(data)
+                ws.send(json.dumps({"type": "exit"}))
+            except Exception:  # noqa: BLE001 — browser went away
+                pass
+            finally:
+                stop.set()
+
+        threading.Thread(target=pump_pty_to_ws, daemon=True, name=f"term-{pid}").start()
+        try:
+            while not stop.is_set():
+                msg = ws.receive(timeout=1)
+                if msg is None:
+                    continue
+                if isinstance(msg, str):  # control message
+                    try:
+                        m = json.loads(msg)
+                    except ValueError:
+                        continue
+                    if m.get("type") == "resize":
+                        netd._set_winsize(fd, m.get("rows"), m.get("cols"))
+                    continue
+                view = memoryview(msg)
+                while view:
+                    n = os.write(fd, view)
+                    view = view[n:]
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            stop.set()
+            try:
+                os.close(fd)  # hang-up for the session
+            except OSError:
+                pass
+            try:
+                netd.call({"op": "terminal-close", "pid": pid}, 10)
+            except NetError:
+                pass
 
     # ------------------------------------------------------------- console
     @sock.route("/ws/console/<ident>")

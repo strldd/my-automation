@@ -42,3 +42,6 @@ SECRET_KEY=""
 # install it with `./install.sh --with-k8s`.
 #TOFU_BIN="/usr/local/bin/tofu"
 #K8S_DIR="/var/lib/virtdeck/k8s"
+
+# Web terminal: "login" shows a login prompt for system accounts (no SSH); "off" disables it.
+#TERMINAL="login"

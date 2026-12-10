@@ -381,6 +381,20 @@ td.rate { width: 150px; white-space: nowrap; font-family: var(--mono); font-size
 td.rate span { display: block; margin-bottom: 4px; }
 .bar.thin { height: 3px; width: 110px; }
 
+/* ---------- terminal ---------- */
+.term-card { display: flex; flex-direction: column; overflow: hidden; }
+.term-bar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.term-state { font-size: 13px; font-weight: 600; }
+.term-title { font-size: 12px; color: var(--muted); max-width: 40ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-tools { display: flex; align-items: center; gap: 6px; }
+.term-tools .input.sm { height: 30px; padding: 0 8px; font-size: 12.5px; width: auto; }
+.term-host { height: calc(100vh - 250px); min-height: 320px; padding: 8px 4px 4px 10px; }
+.term-el, .term-el .xterm { height: 100%; }
+.term-el .xterm-viewport { scrollbar-width: thin; }
+.term-el .xterm, .term-el .xterm-viewport, .term-el .xterm-scrollable-element { background-color: var(--term-bg, transparent) !important; }
+.term-foot { font-size: 12px; padding: 8px 14px; border-top: 1px solid var(--line); }
+kbd { font: 11px var(--mono); padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); }
+
 /* ---------- kubernetes ---------- */
 .callout { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border-radius: 10px; margin-bottom: 14px;
   border: 1px solid var(--line); background: var(--panel); font-size: 13.5px; line-height: 1.5; }
@@ -392,6 +406,8 @@ td.rate span { display: block; margin-bottom: 4px; }
   word-break: break-word; background: var(--bg); border-top: 1px solid var(--line); color: var(--text); }
 .modal .logbox { border: 1px solid var(--line); border-radius: 8px; }
 pre.code { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); font: 12.5px var(--mono); overflow-x: auto; }
+.kc-actions { display: flex; gap: 8px; margin-bottom: 8px; }
+.kc-text { width: 100%; font-size: 11.5px; line-height: 1.45; white-space: pre; resize: vertical; }
 .k8s-sum { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 8px; background: var(--bg); font-size: 13px; margin-top: 6px; }
 .sub-label { font-size: 12px; font-weight: 600; color: var(--muted); margin: 10px 0 4px; text-transform: uppercase; letter-spacing: .04em; }
 details.adv { margin: 4px 0 12px; }

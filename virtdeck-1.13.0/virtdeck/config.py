@@ -13,6 +13,7 @@ def load_config() -> dict:
         "SECURE_COOKIES": "0",
         "BIND": "0.0.0.0:9090",
         "TLS": "self-signed",
+        "TERMINAL": "login",     # web terminal: login (a console login prompt) or off
         "TOFU_BIN": "",          # path to the OpenTofu binary; default: `tofu` on PATH
         "K8S_DIR": "",           # Kubernetes cluster state; default /var/lib/virtdeck/k8s
     }

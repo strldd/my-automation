@@ -439,9 +439,26 @@ class TestLifecycle(unittest.TestCase):
 
         det = self.m.detail("lab")
         self.assertEqual(det["state"], "bootstrapping")  # API unreachable in tests
+        # the list page shows the same live state as the detail page
+        self.m._api = lambda c: {"reachable": True, "ready": 3, "nodes": []}
+        self.assertEqual(self.m.detail("lab")["state"], "ready")
+        self.assertEqual(self.m.info()["clusters"][0]["state"], "ready")
+        del self.m._api
         self.assertEqual([n["name"] for n in det["nodes"]], ["lab-cp1", "lab-w1", "lab-w2"])
-        kc = json.loads(self.m.kubeconfig("lab"))
-        self.assertEqual(kc["clusters"][0]["cluster"]["server"], "https://192.168.150.11:6443")
+        kc_text = self.m.kubeconfig("lab")
+        self.assertTrue(kc_text.startswith("apiVersion: v1\nkind: Config\n"))
+        try:
+            import yaml
+        except ImportError:
+            yaml = None
+        if yaml:
+            kc = yaml.safe_load(kc_text)
+            self.assertEqual(kc["clusters"][0]["cluster"]["server"], "https://192.168.150.11:6443")
+            self.assertEqual(kc["current-context"], "lab")
+            self.assertEqual(kc["contexts"][0]["context"], {"cluster": "lab", "user": "virtdeck-admin@lab"})
+            import base64
+            self.assertIn(b"BEGIN CERTIFICATE", base64.b64decode(kc["users"][0]["user"]["client-certificate-data"]))
+            self.assertIn(b"PRIVATE KEY", base64.b64decode(kc["users"][0]["user"]["client-key-data"]))
         self.assertTrue(self.m.project_zip("lab").startswith(b"PK"))
         self.assertIn("fake tofu apply", self.m.log("lab")["text"])
 

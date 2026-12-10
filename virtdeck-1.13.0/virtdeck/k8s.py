@@ -435,16 +435,17 @@ class Clusters:
             "pod_cidr": POD_CIDR, "service_cidr": SERVICE_CIDR,
             "suggested_cidr": self._free_cidr(),
             "bridges": bridges,
-            "clusters": self.list(),
+            "clusters": self.list(live=True),
         }
 
-    def list(self) -> list[dict]:
+    def list(self, live: bool = False) -> list[dict]:
+        """live=True asks each cluster's API (cached a few seconds) so the state matches the detail page."""
         out = []
         if os.path.isdir(self.root):
             for name in sorted(os.listdir(self.root)):
                 c = self._load(name)
                 if c:
-                    out.append(self._summary(c, live=False))
+                    out.append(self._summary(c, live=live))
         return out
 
     def _summary(self, c: dict, live: bool = True) -> dict:
@@ -531,7 +532,7 @@ class Clusters:
             return hit[1]
         out: dict = {"reachable": False}
         try:
-            nodes = self._kreq(c, "GET", "/api/v1/nodes", timeout=3)
+            nodes = self._kreq(c, "GET", "/api/v1/nodes", timeout=2)
             out = {"reachable": True, "nodes": [], "ready": 0}
             for it in nodes.get("items", []):
                 conds = {x["type"]: x["status"] for x in it.get("status", {}).get("conditions", [])}
@@ -547,7 +548,7 @@ class Clusters:
                     "version": info.get("kubeletVersion"), "runtime": info.get("containerRuntimeVersion"),
                     "os": info.get("osImage"), "unschedulable": bool(it.get("spec", {}).get("unschedulable")),
                 })
-            ver = self._kreq(c, "GET", "/version", timeout=3)
+            ver = self._kreq(c, "GET", "/version", timeout=2)
             out["version"] = ver.get("gitVersion") if isinstance(ver, dict) else None
         except Exception as e:  # noqa: BLE001 — not up yet, network, TLS...
             out = {"reachable": False, "error": str(e)[:200]}
@@ -810,14 +811,27 @@ class Clusters:
             with open(os.path.join(pki, f), "rb") as fh:
                 return base64.b64encode(fh.read()).decode()
         user = f"virtdeck-admin@{name}"
-        return _yaml({
-            "apiVersion": "v1", "kind": "Config", "current-context": name,
-            "clusters": [{"name": name, "cluster": {"server": f"https://{c['endpoint']}:6443",
-                                                    "certificate-authority-data": b64("ca.crt")}}],
-            "users": [{"name": user, "user": {"client-certificate-data": b64("admin.crt"),
-                                              "client-key-data": b64("admin.key")}}],
-            "contexts": [{"name": name, "context": {"cluster": name, "user": user}}],
-        }) + "\n"
+        # Standard kubeconfig layout (what `kubectl config view --raw` prints), to paste on a client.
+        return (
+            "apiVersion: v1\n"
+            "kind: Config\n"
+            "clusters:\n"
+            f"- name: {name}\n"
+            "  cluster:\n"
+            f"    server: https://{c['endpoint']}:6443\n"
+            f"    certificate-authority-data: {b64('ca.crt')}\n"
+            "contexts:\n"
+            f"- name: {name}\n"
+            "  context:\n"
+            f"    cluster: {name}\n"
+            f"    user: {user}\n"
+            f"current-context: {name}\n"
+            "users:\n"
+            f"- name: {user}\n"
+            "  user:\n"
+            f"    client-certificate-data: {b64('admin.crt')}\n"
+            f"    client-key-data: {b64('admin.key')}\n"
+        )
 
     def ssh_private_key(self, name: str) -> str:
         self._get(name)
